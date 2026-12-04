@@ -1,6 +1,14 @@
 import type {
+  AvailableCommand,
   ContentBlock,
+  CreateElicitationRequest,
+  CreateElicitationResponse,
+  ElicitationContentValue,
+  ElicitationPropertySchema,
+  ElicitationSchema,
   InitializeResponse,
+  PlanEntry,
+  PlanUpdateContent,
   RequestPermissionRequest,
   SessionConfigOption,
   SessionConfigSelectOption,
@@ -14,7 +22,13 @@ import type {
 } from "@agentclientprotocol/sdk/unstable"
 
 export type {
+  AvailableCommand,
   ContentBlock,
+  ElicitationContentValue,
+  ElicitationPropertySchema,
+  ElicitationSchema,
+  PlanEntry,
+  PlanUpdateContent,
   SessionConfigOption,
   SessionConfigSelectOption,
   SessionUpdate,
@@ -28,6 +42,8 @@ export type {
 export type InitializeResult = InitializeResponse
 export type SessionConfigResult = SetSessionConfigOptionResponse
 export type PermissionRequest = RequestPermissionRequest
+export type ElicitationRequest = CreateElicitationRequest
+export type ElicitationResponse = CreateElicitationResponse
 
 export interface AcpRpcErrorShape {
   code: number

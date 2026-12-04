@@ -14,11 +14,28 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { AgentRegistry, PromptEvent, PromptImage } from "./agents"
-import { AcpAbortError, AcpRpcError, AcpTimeoutError, type PermissionRequest } from "./acp/protocol"
+import {
+  AcpAbortError,
+  AcpRpcError,
+  AcpTimeoutError,
+  type ElicitationRequest,
+  type ElicitationResponse,
+  type PermissionRequest,
+  type PlanEntry,
+} from "./acp/protocol"
+
+export interface ProviderElicitationInput {
+  sessionID?: string
+  agent: string
+  request: ElicitationRequest
+  signal?: AbortSignal
+}
 
 export interface AcpProviderSdkOptions {
   /** Working directory used for ACP sessions that do not configure their own cwd. */
   cwd: string
+  /** Optional handler routing ACP `elicitation/create` requests to OpenCode's native question UI. */
+  onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
 }
 
 export interface AcpProviderSdk {
@@ -110,7 +127,7 @@ function resolveLiveRegistry(preferred: AgentRegistry, cwd: string): AgentRegist
 export function createAcpProviderSdk(registry: AgentRegistry, options: AcpProviderSdkOptions): AcpProviderSdk {
   const conversations = new Map<string, ConversationState>()
   const makeModel = (modelId: string): LanguageModelV3 =>
-    new AcpLanguageModel(modelId, registry, options.cwd, conversations)
+    new AcpLanguageModel(modelId, registry, options.cwd, conversations, options.onElicitation)
   return {
     languageModel: makeModel,
     chat: makeModel,
@@ -126,17 +143,20 @@ export class AcpLanguageModel implements LanguageModelV3 {
   readonly #registry: AgentRegistry
   readonly #cwd: string
   readonly #conversations: Map<string, ConversationState>
+  readonly #onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
 
   constructor(
     modelId: string,
     registry: AgentRegistry,
     cwd: string,
     conversations: Map<string, ConversationState>,
+    onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>,
   ) {
     this.modelId = modelId
     this.#registry = registry
     this.#cwd = cwd
     this.#conversations = conversations
+    this.#onElicitation = onElicitation
   }
 
   async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
@@ -157,6 +177,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
     let activeRegistry = registry
     let resolved = await this.#resolveTurn(activeRegistry, options)
     const tools = new Map<string, TrackedTool>()
+    const plans = new Map<string, Extract<PromptEvent, { type: "plan" }>>()
     const content: LanguageModelV3Content[] = []
 
     const runGenerate = async () =>
@@ -175,9 +196,16 @@ export class AcpLanguageModel implements LanguageModelV3 {
         thoughtLevel: resolved.effectiveThoughtLevel,
         signal: options.abortSignal,
         permission: resolved.permission,
+        ...(resolved.elicitation ? { elicitation: resolved.elicitation } : {}),
         onEvent: (event) => {
           if (event.type === "tool") {
             updateTrackedTool(tools, event)
+          } else if (event.type === "plan") {
+            if (event.removed) {
+              plans.delete(event.planId)
+            } else {
+              plans.set(event.planId, event)
+            }
           }
         },
       })
@@ -232,6 +260,27 @@ export class AcpLanguageModel implements LanguageModelV3 {
           toolName: tracked.toolName,
           result: formatToolResult(tracked, finalStatus),
           ...(ERROR_TOOL_STATUSES.has(finalStatus) ? { isError: true } : {}),
+          dynamic: true,
+        })
+      }
+
+      for (const plan of plans.values()) {
+        const rendered = renderPlanToolCall(plan)
+        if (!rendered) continue
+        const planCallId = `acp-plan-${plan.planId}`
+        content.push({
+          type: "tool-call",
+          toolCallId: planCallId,
+          toolName: rendered.toolName,
+          input: rendered.inputJson,
+          providerExecuted: true,
+          dynamic: true,
+        })
+        content.push({
+          type: "tool-result",
+          toolCallId: planCallId,
+          toolName: rendered.toolName,
+          result: rendered.result,
           dynamic: true,
         })
       }
@@ -323,6 +372,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
         let streamedThought = ""
         let emittedAny = false
         let emittedFinish = false
+        let planSeq = 0
         const tools = new Map<string, TrackedTool>()
 
         const closeText = () => {
@@ -437,12 +487,35 @@ export class AcpLanguageModel implements LanguageModelV3 {
               thoughtLevel: activeResolved.effectiveThoughtLevel,
               signal: controller.signal,
               permission: activeResolved.permission,
+              ...(activeResolved.elicitation ? { elicitation: activeResolved.elicitation } : {}),
               onEvent: (event: PromptEvent) => {
                 if (closed) return
                 if (event.type === "text" && event.text) {
                   emitText(event.text)
                 } else if (event.type === "thought" && event.text) {
                   emitReasoning(event.text)
+                } else if (event.type === "plan") {
+                  if (event.removed) return
+                  const rendered = renderPlanToolCall(event)
+                  if (!rendered) return
+                  closeContentBlocks()
+                  const planCallId = `acp-plan-${event.planId}-${++planSeq}`
+                  emittedAny = true
+                  emit({
+                    type: "tool-call",
+                    toolCallId: planCallId,
+                    toolName: rendered.toolName,
+                    input: rendered.inputJson,
+                    providerExecuted: true,
+                    dynamic: true,
+                  })
+                  emit({
+                    type: "tool-result",
+                    toolCallId: planCallId,
+                    toolName: rendered.toolName,
+                    result: rendered.result,
+                    dynamic: true,
+                  })
                 } else if (event.type === "tool") {
                   const tracked = updateTrackedTool(tools, event)
                   const status = event.status.toLowerCase()
@@ -649,6 +722,17 @@ export class AcpLanguageModel implements LanguageModelV3 {
 
     const permission = async (_permissionRequest: PermissionRequest) =>
       runtime.permission === "deny" ? ("deny" as const) : ("allow" as const)
+    const headerSessionId = getHeader(options.headers, "x-acp-session")
+    const elicitation =
+      !isAuxiliary && this.#onElicitation
+        ? (request: ElicitationRequest) =>
+            this.#onElicitation!({
+              sessionID: headerSessionId,
+              agent: runtime.name,
+              request,
+              signal: options.abortSignal,
+            })
+        : undefined
     const effectiveThoughtLevel = isAuxiliary ? undefined : acpThoughtLevel
 
     return {
@@ -665,9 +749,41 @@ export class AcpLanguageModel implements LanguageModelV3 {
       images,
       fallbackImages,
       permission,
+      elicitation,
       effectiveThoughtLevel,
     }
   }
+}
+
+function renderPlanToolCall(
+  event: Extract<PromptEvent, { type: "plan" }>,
+): { toolName: string; inputJson: string; result: string } | undefined {
+  if (Array.isArray(event.entries)) {
+    const todos = event.entries.map((entry: PlanEntry, index: number) => ({
+      id: `${event.planId}-${index + 1}`,
+      content: entry.content,
+      status: entry.status,
+      priority: entry.priority,
+    }))
+    const lines = event.entries.map((entry: PlanEntry) => {
+      const box = entry.status === "completed" ? "[x]" : entry.status === "in_progress" ? "[~]" : "[ ]"
+      return `${box} ${entry.content}`
+    })
+    return {
+      toolName: "todowrite",
+      inputJson: safeJsonStringify({ todos }),
+      result: lines.length > 0 ? lines.join("\n") : "Plan cleared.",
+    }
+  }
+  if (typeof event.markdown === "string" && event.markdown.trim()) {
+    const markdown = event.markdown.trim()
+    return {
+      toolName: "plan",
+      inputJson: safeJsonStringify({ planId: event.planId }),
+      result: markdown.length > MAX_TOOL_OUTPUT_CHARS ? `${markdown.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n…` : markdown,
+    }
+  }
+  return undefined
 }
 
 function updateTrackedTool(

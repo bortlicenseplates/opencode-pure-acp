@@ -94,6 +94,9 @@ plugin options. With no configuration at all, the plugin offers a single
 | `model` | ACP model value to select for every new session. |
 | `models` | Optional allow-list of advertised model values to expose for this agent. |
 | `thoughtLevel` | Default ACP thinking / effort level value for sessions (aliases: `thinking`, `thinkingLevel`, `reasoningEffort`). |
+| `additionalDirectories` | Extra directories passed via ACP `additionalDirectories` when the agent advertises support. |
+| `skills` | Override global OpenCode skill mirroring for this agent (`true` or `false`). |
+| `commands` | Override global ACP slash-command registration for this agent (`true` or `false`). |
 
 Global options sitting next to `agents`:
 
@@ -104,6 +107,9 @@ Global options sitting next to `agents`:
 - `modelCacheTtlMs` — cache TTL in ms for discovered models and thinking levels (default 24h; `0` disables).
 - `sessionTtlMs` — how long in ms to persist ACP session IDs and conversation offsets on disk for `session/resume` across plugin reloads and restarts (default 7d; `0` disables).
 - `sessionStorePath` — optional custom path for persisted session state (defaults to `~/.cache/opencode-acp/sessions.json`).
+- `skills` — mirror OpenCode skills into a temporary `.agents/skills` directory passed via ACP `additionalDirectories` (`true` by default, `false` to disable, or an array of skill IDs to allowlist).
+- `commands` — register advertised ACP slash commands (`available_commands_update`) in OpenCode's palette as `/<agent>:<command>` (`true` by default).
+- `elicitation` — advertise standard ACP form elicitation (`elicitation/create`) and route structured agent questions to OpenCode's native `question` UI (`true` by default).
 
 ### Permission policies
 
@@ -117,20 +123,23 @@ Global options sitting next to `agents`:
 
 ## What the client supports
 
-- `initialize` with `fs.readTextFile`, `fs.writeTextFile`, and `terminal`
-  capabilities
+- `initialize` with `fs.readTextFile`, `fs.writeTextFile`, `terminal`, and
+  `elicitation.form` capabilities
 - `session/new`, `session/resume` (with `session/load` fallback), `session/prompt`,
-  `session/cancel`, `session/set_config_option`, `session/close` (with `systemPrompt` when advertised)
+  `session/cancel`, `session/set_config_option`, `session/close` (with `systemPrompt` and `additionalDirectories` when advertised)
 - `fs/read_text_file`, `fs/write_text_file`
 - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill`, `terminal/release`
 - `session/request_permission`
+- `elicitation/create` (standard ACP form elicitation routed to OpenCode's native `question` UI)
 - streamed `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
-  `tool_call_update`, and `usage_update`
+  `tool_call_update`, `plan`, `plan_update`, `available_commands_update`, and `usage_update`
+- OpenCode skill mirroring via standard ACP `additionalDirectories` (no MCP bridge)
+- ACP slash commands registered in OpenCode's command palette as `/<agent>:<command>`
 - graceful drain on plugin reload (in-flight turns finish on the old connection while new turns route to the reloaded plugin and resume the same ACP session)
 - automatic reconnect, resume, and history-replay fallback if the remote ACP process crashes or a saved session expires
 
-Not implemented: `elicitation/*`, MCP server pass-through, and `authenticate`
+Not implemented: URL-mode elicitation, MCP server injection/pass-through, and `authenticate`
 beyond the configured `authMethod`.
 
 ### Model and thinking-level selection

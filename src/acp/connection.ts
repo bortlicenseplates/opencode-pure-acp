@@ -16,7 +16,10 @@ import {
   AcpAbortError,
   AcpRpcError,
   AcpTimeoutError,
+  type AvailableCommand,
   type ContentBlock,
+  type ElicitationRequest,
+  type ElicitationResponse,
   type InitializeResult,
   type PermissionOutcome,
   type PermissionRequest,
@@ -34,6 +37,8 @@ export interface AcpConnectionOptions {
   env?: Record<string, string>
   clientInfo: { name: string; title?: string; version: string }
   onPermission?: (request: PermissionRequest) => Promise<PermissionOutcome> | PermissionOutcome
+  onElicitation?: (request: ElicitationRequest) => Promise<ElicitationResponse> | ElicitationResponse
+  onAvailableCommands?: (sessionId: string, commands: AvailableCommand[]) => void
   onLog?: (level: "info" | "warn" | "error", message: string) => void
 }
 
@@ -136,7 +141,15 @@ export class AcpConnection {
       .onRequest(methods.client.session.requestPermission, async ({ params }) => ({
         outcome: await this.#permissionOutcome(params),
       }))
+      .onRequest(methods.client.elicitation.create, async ({ params }) => this.#elicitationOutcome(params))
       .onNotification(methods.client.session.update, ({ params }) => {
+        if (params.update.sessionUpdate === "available_commands_update" && Array.isArray(params.update.availableCommands)) {
+          try {
+            this.#options.onAvailableCommands?.(params.sessionId, params.update.availableCommands)
+          } catch (error) {
+            this.#log("error", `available_commands_update listener failed: ${errorMessage(error)}`)
+          }
+        }
         const set = this.#listeners.get(params.sessionId)
         if (!set) return
         for (const listener of set) {
@@ -174,6 +187,7 @@ export class AcpConnection {
           clientCapabilities: {
             fs: { readTextFile: true, writeTextFile: true },
             terminal: true,
+            ...(this.#options.onElicitation ? { elicitation: { form: {} } } : {}),
           },
           clientInfo: {
             name: this.#options.clientInfo.name,
@@ -577,6 +591,22 @@ export class AcpConnection {
     const option = kinds.map((kind) => params.options.find((candidate) => candidate.kind === kind)).find(Boolean)
     if (!option) return { outcome: "cancelled" }
     return { outcome: "selected", optionId: option.optionId }
+  }
+
+  async #elicitationOutcome(params: ElicitationRequest): Promise<ElicitationResponse> {
+    const sessionId = "sessionId" in params && typeof params.sessionId === "string" ? params.sessionId : undefined
+    if (sessionId && this.#cancelled.has(sessionId)) return { action: "cancel" }
+    const handler = this.#options.onElicitation
+    if (!handler) return { action: "decline" }
+
+    try {
+      const response = await handler(params)
+      if (sessionId && this.#cancelled.has(sessionId)) return { action: "cancel" }
+      return response
+    } catch (error) {
+      this.#log("warn", `elicitation handler failed: ${errorMessage(error)}`)
+      return { action: "decline" }
+    }
   }
 
   #die(error: Error, killProc = false): void {

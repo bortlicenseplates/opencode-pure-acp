@@ -2,9 +2,15 @@ import { Model, Provider, type Plugin as PluginAPI } from "@opencode/plugin"
 import { promises as fs } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import { AgentRegistry, type AgentRuntime, type PromptEvent, type PromptOutcome } from "./agents"
-import type { PermissionOutcome, PermissionRequest } from "./acp/protocol"
+import type { ElicitationRequest, ElicitationResponse, PermissionOutcome, PermissionRequest } from "./acp/protocol"
 import { loadConfig } from "./config"
+import {
+  answersToElicitationResponse,
+  extractQuestionAnswers,
+  translateElicitationForm,
+} from "./elicitation"
 import { createAcpProviderSdk, registerActiveRegistry, unregisterActiveRegistry } from "./provider"
+import { mirrorOpenCodeSkills, type MirroredSkills } from "./skills"
 
 const PROVIDER_ID = "acp"
 const AISDK_PACKAGE_NAME = "opencode-acp"
@@ -24,14 +30,49 @@ export default {
   async setup(ctx) {
     const config = loadConfig(ctx.options)
     const isAcpChild = process.env.OPENCODE_ACP_CLIENT === "1"
-    const registry = new AgentRegistry(config, (level, message) => {
-      const line = `[opencode-acp] ${message}`
-      if (level === "error") console.error(line)
-      else if (level === "warn") console.warn(line)
-      else console.log(line)
-    })
-
     const log = (message: string) => console.log(`[opencode-acp] ${message}`)
+
+    let mirroredSkills: MirroredSkills = { skillIds: new Set<string>(), mirroredCount: 0, dispose: async () => {} }
+    if (!isAcpChild && config.skills !== false) {
+      try {
+        const listed = await ctx.skill.list({ location: { directory: ctx.location.directory } })
+        const allowlist = Array.isArray(config.skills) ? config.skills : undefined
+        mirroredSkills = await mirrorOpenCodeSkills(listed?.data ?? [], { allowlist })
+        if (mirroredSkills.mirroredCount > 0 && mirroredSkills.dir) {
+          log(`mirrored ${mirroredSkills.mirroredCount} OpenCode skill(s) for ACP additionalDirectories`)
+        }
+      } catch (error) {
+        log(`could not mirror OpenCode skills: ${errorMessage(error)}`)
+      }
+    }
+
+    let cleanedUp = false
+    let commandReloadTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleCommandReload = () => {
+      if (cleanedUp || isAcpChild || config.commands === false) return
+      if (commandReloadTimer) clearTimeout(commandReloadTimer)
+      commandReloadTimer = setTimeout(() => {
+        commandReloadTimer = undefined
+        if (cleanedUp) return
+        void ctx.command.reload().catch(() => {})
+      }, 50)
+    }
+
+    const registry = new AgentRegistry(
+      config,
+      (level, message) => {
+        const line = `[opencode-acp] ${message}`
+        if (level === "error") console.error(line)
+        else if (level === "warn") console.warn(line)
+        else console.log(line)
+      },
+      {
+        ...(mirroredSkills.dir ? { skillsDir: mirroredSkills.dir } : {}),
+        advertiseElicitation: !isAcpChild && config.elicitation !== false,
+        onAvailableCommands: () => scheduleCommandReload(),
+      },
+    )
+
     log(
       `registered ${config.agents.length} agent(s): ${config.agents.map((agent) => agent.name).join(", ")} ` +
         `(default: ${config.defaultAgent})`,
@@ -41,10 +82,16 @@ export default {
     let registration: { dispose(): Promise<void> } | undefined
 
     const cleanup = async () => {
+      cleanedUp = true
+      if (commandReloadTimer) {
+        clearTimeout(commandReloadTimer)
+        commandReloadTimer = undefined
+      }
       unregisterActiveRegistry(ctx.location.directory, registry)
       if (registration) await registration.dispose().catch(() => {})
       for (const fn of providerCleanups.splice(0).reverse()) await fn().catch(() => {})
       await registry.drain().catch(() => {})
+      await mirroredSkills.dispose().catch(() => {})
     }
 
     registerActiveRegistry(ctx.location.directory, registry)
@@ -61,7 +108,15 @@ export default {
       }
 
       if (config.provider.enabled && !isAcpChild) {
-      const sdk = createAcpProviderSdk(registry, { cwd: ctx.location.directory })
+      const sdk = createAcpProviderSdk(registry, {
+        cwd: ctx.location.directory,
+        ...(config.elicitation !== false
+          ? {
+              onElicitation: ({ sessionID, request, signal }) =>
+                handleOpenCodeElicitation(ctx, request, { sessionID, signal }),
+            }
+          : {}),
+      })
       const providerID = Provider.ID.make(PROVIDER_ID)
       const info = {
         ...Provider.Info.empty(providerID),
@@ -143,6 +198,49 @@ export default {
       providerCleanups.push(() => requestHook.dispose())
       log(`provider ${PROVIDER_ID} (${AISDK_PACKAGE}) with ${models.length} model(s)`)
     }
+
+      if (!isAcpChild && config.commands !== false) {
+        const commandRegistration = await ctx.command.transform((editor) => {
+          const seen = new Set<string>()
+          for (const agent of config.agents) {
+            if (agent.commands === false) continue
+            const runtime = registry.resolve(agent.name)
+            for (const cmd of runtime.availableCommands) {
+              if (mirroredSkills.skillIds.has(cmd.name)) continue
+              const fullName = `${agent.name}:${cmd.name}`
+              if (seen.has(fullName)) continue
+              seen.add(fullName)
+              editor.add({
+                name: fullName,
+                description: cmd.description || `Run /${cmd.name} on ${agent.name} (ACP)`,
+                execute: async ({ sessionID, prompt, delivery }) => {
+                  const sessionInfo = await ctx.session.get({ sessionID }).catch(() => undefined)
+                  const selectedModel = (sessionInfo as { model?: { providerID?: string; id?: string } } | undefined)?.model
+                  if (selectedModel?.providerID) {
+                    const modelId = String(selectedModel.id ?? "")
+                    const matchesAgent =
+                      selectedModel.providerID === PROVIDER_ID &&
+                      (modelId === agent.name || modelId.startsWith(`${agent.name}::`))
+                    if (!matchesAgent) {
+                      throw new Error(
+                        `Command /${fullName} belongs to ACP agent "${agent.name}". Switch this session to model acp/${agent.name} first.`,
+                      )
+                    }
+                  }
+                  const args = extractCommandArgs(prompt.text, fullName, cmd.name)
+                  const forwardText = args ? `/${cmd.name} ${args}` : `/${cmd.name}`
+                  await ctx.session.prompt({
+                    sessionID,
+                    text: forwardText,
+                    delivery,
+                  })
+                },
+              })
+            }
+          }
+        })
+        providerCleanups.push(() => commandRegistration.dispose())
+      }
 
     registration = await ctx.tool.transform((editor) => {
       editor.namespace({
@@ -232,6 +330,18 @@ export default {
                 newSession: input.newSession,
                 signal: tool.signal,
                 permission: makePermissionHandler(ctx, runtime, tool),
+                ...(config.elicitation !== false
+                  ? {
+                      elicitation: (request: ElicitationRequest) =>
+                        handleOpenCodeElicitation(ctx, request, {
+                          sessionID: tool.sessionID,
+                          agent: tool.agent,
+                          messageID: tool.messageID,
+                          signal: tool.signal,
+                          progress: tool.progress,
+                        }),
+                    }
+                  : {}),
                 onEvent: progress,
               })
             } finally {
@@ -519,6 +629,13 @@ function makeProgress(agentName: string, progress: (update: Record<string, unkno
       schedule({ title: `${event.title}`, status: event.status, tool: event.kind })
       return
     }
+    if (event.type === "plan" && !event.removed) {
+      const doneCount = event.entries?.filter((entry) => entry.status === "completed").length ?? 0
+      const totalCount = event.entries?.length ?? 0
+      const label = totalCount > 0 ? `plan (${doneCount}/${totalCount})` : "plan updated"
+      schedule({ title: `ACP ${agentName}`, status: label })
+      return
+    }
     if (event.type === "queue") {
       schedule({ title: `ACP ${agentName}`, status: `queued (${event.position} ahead)` })
     }
@@ -554,6 +671,79 @@ function formatOutcome(outcome: PromptOutcome): string {
   if (body) return header ? `${header}\n\n${body}${failures}` : `${body}${failures}`
   if (header) return `${header}${failures}`
   return `The ${outcome.agent} agent finished without returning text (stopReason: ${outcome.stopReason}).${failures}`
+}
+
+function extractCommandArgs(rawText: string, fullName: string, shortName: string): string {
+  const trimmed = rawText.trim()
+  if (!trimmed) return ""
+  for (const prefix of [`/${fullName}`, `/${shortName}`]) {
+    if (trimmed === prefix) return ""
+    if (trimmed.startsWith(`${prefix} `) || trimmed.startsWith(`${prefix}\t`) || trimmed.startsWith(`${prefix}\n`)) {
+      return trimmed.slice(prefix.length).trim()
+    }
+  }
+  return trimmed
+}
+
+async function handleOpenCodeElicitation(
+  ctx: Parameters<PluginAPI.Plugin["setup"]>[0],
+  request: ElicitationRequest,
+  context: {
+    sessionID?: string
+    agent?: string
+    messageID?: string
+    signal?: AbortSignal
+    progress?: (update: Record<string, unknown>) => Promise<void>
+  },
+): Promise<ElicitationResponse> {
+  const translated = translateElicitationForm(request)
+  if (!translated || !context.sessionID) {
+    return { action: "decline" }
+  }
+
+  try {
+    const tools = await ctx.tool.list()
+    const questionTool = tools.find((candidate) => candidate.id === "question" || candidate.name === "question")
+    if (!questionTool) return { action: "decline" }
+
+    let agentID = context.agent
+    if (!agentID) {
+      const session = await ctx.session.get({ sessionID: context.sessionID }).catch(() => undefined)
+      const sessionAgent = (session as { agent?: string } | undefined)?.agent
+      agentID = typeof sessionAgent === "string" && sessionAgent ? sessionAgent : "build"
+    }
+
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    if (context.signal?.aborted) return { action: "cancel" }
+    context.signal?.addEventListener("abort", onAbort, { once: true })
+
+    try {
+      const result = await questionTool.execute(
+        { questions: translated.questions },
+        {
+          sessionID: context.sessionID as never,
+          agent: agentID as never,
+          messageID: (context.messageID ?? `acp-elicitation-${Date.now()}`) as never,
+          id: `acp-elicit-${Date.now().toString(36)}` as never,
+          signal: controller.signal,
+          progress: context.progress ?? (async () => {}),
+          tool: { call: () => { throw new Error("nested tool call not supported") } } as never,
+        },
+      )
+      const answers = extractQuestionAnswers(result, translated.fields.length)
+      if (!answers) return { action: "decline" }
+      return answersToElicitationResponse(translated, answers)
+    } finally {
+      context.signal?.removeEventListener("abort", onAbort)
+    }
+  } catch (error) {
+    const msg = errorMessage(error).toLowerCase()
+    if (context.signal?.aborted || msg.includes("cancel") || msg.includes("abort")) {
+      return { action: "cancel" }
+    }
+    return { action: "decline" }
+  }
 }
 
 function errorMessage(error: unknown): string {

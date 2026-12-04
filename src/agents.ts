@@ -11,11 +11,15 @@ import {
   thoughtLevelConfigOption,
 } from "./acp/protocol"
 import type {
+  AvailableCommand,
   ContentBlock,
+  ElicitationRequest,
+  ElicitationResponse,
   InitializeResult,
   ModelOption,
   PermissionOutcome,
   PermissionRequest,
+  PlanEntry,
   PromptResult,
   SessionConfigOption,
 } from "./acp/protocol"
@@ -47,6 +51,7 @@ export interface PromptInput {
   thoughtLevel?: string
   signal?: AbortSignal
   permission: (request: PermissionRequest) => Promise<PermissionOutcome>
+  elicitation?: (request: ElicitationRequest) => Promise<ElicitationResponse>
   onEvent?: (event: PromptEvent) => void
 }
 
@@ -63,6 +68,13 @@ export type PromptEvent =
       rawOutput?: unknown
       content?: unknown
       locations?: Array<{ path: string; line?: number | null }>
+    }
+  | {
+      type: "plan"
+      planId: string
+      entries?: PlanEntry[]
+      markdown?: string
+      removed?: boolean
     }
   | { type: "queue"; position: number }
 
@@ -118,6 +130,15 @@ interface SessionState {
   thoughtLevel?: string
 }
 
+export interface AgentRegistryOptions {
+  /** Mirrored OpenCode skills root passed via ACP `additionalDirectories` when supported. */
+  skillsDir?: string
+  /** Whether to advertise ACP `clientCapabilities.elicitation.form` on spawned connections. */
+  advertiseElicitation?: boolean
+  /** Invoked whenever an agent advertises an updated list of ACP slash commands. */
+  onAvailableCommands?: (agent: string, commands: AvailableCommand[]) => void
+}
+
 export class AgentRegistry {
   readonly config: AcpConfig
   readonly sessionStore: SessionStore
@@ -126,20 +147,34 @@ export class AgentRegistry {
   #disposed = false
   #draining = false
 
-  constructor(config: AcpConfig, log?: (level: "info" | "warn" | "error", message: string) => void) {
+  constructor(
+    config: AcpConfig,
+    log?: (level: "info" | "warn" | "error", message: string) => void,
+    options?: AgentRegistryOptions,
+  ) {
     this.config = config
     this.#log = log ?? (() => {})
     this.sessionStore = new SessionStore({
       path: config.sessionStorePath,
       ttlMs: config.sessionTtlMs ?? 0,
     })
+    const globalSkillsEnabled = config.skills !== false
     for (const agent of config.agents) {
+      const skillsEnabled = agent.skills ?? globalSkillsEnabled
       this.#agents.set(
         agent.name,
         new AgentRuntime(agent, config.timeout, this.#log, {
           maxTimeout: config.maxTimeout ?? 0,
           modelCacheTtlMs: config.modelCacheTtlMs ?? 0,
           sessionStore: this.sessionStore,
+          ...(skillsEnabled && options?.skillsDir ? { skillsDir: options.skillsDir } : {}),
+          advertiseElicitation: options?.advertiseElicitation ?? config.elicitation ?? false,
+          ...(options?.onAvailableCommands
+            ? {
+                onAvailableCommands: (commands: AvailableCommand[]) =>
+                  options.onAvailableCommands!(agent.name, commands),
+              }
+            : {}),
         }),
       )
     }
@@ -207,6 +242,9 @@ export class AgentRuntime {
   readonly #maxTimeout: number
   readonly #modelCacheTtlMs: number
   readonly #sessionStore: SessionStore
+  readonly #skillsDir?: string
+  readonly #advertiseElicitation: boolean
+  readonly #onAvailableCommands?: (commands: AvailableCommand[]) => void
   readonly #log: (level: "info" | "warn" | "error", message: string) => void
   #connection?: AcpConnection
   #connecting?: Promise<AcpConnection>
@@ -220,6 +258,8 @@ export class AgentRuntime {
   #sessionQueues = new Map<string, { tail: Promise<unknown>; depth: number }>()
   #activeTurns = new Map<string, { label: string; sessionId: string; controller: AbortController }>()
   #permissions = new Map<string, (request: PermissionRequest) => Promise<PermissionOutcome>>()
+  #elicitations = new Map<string, (request: ElicitationRequest) => Promise<ElicitationResponse>>()
+  #availableCommands: AvailableCommand[] = []
   #modelOptions: ModelOption[] = []
   #modelConfigId?: string
   #currentModel?: string
@@ -233,7 +273,14 @@ export class AgentRuntime {
     config: AcpAgentConfig,
     timeout: number,
     log: (level: "info" | "warn" | "error", message: string) => void,
-    options?: { maxTimeout?: number; modelCacheTtlMs?: number; sessionStore?: SessionStore },
+    options?: {
+      maxTimeout?: number
+      modelCacheTtlMs?: number
+      sessionStore?: SessionStore
+      skillsDir?: string
+      advertiseElicitation?: boolean
+      onAvailableCommands?: (commands: AvailableCommand[]) => void
+    },
   ) {
     this.name = config.name
     this.#config = config
@@ -241,6 +288,9 @@ export class AgentRuntime {
     this.#maxTimeout = options?.maxTimeout ?? 0
     this.#modelCacheTtlMs = options?.modelCacheTtlMs ?? 0
     this.#sessionStore = options?.sessionStore ?? new SessionStore({ ttlMs: 0 })
+    this.#skillsDir = options?.skillsDir
+    this.#advertiseElicitation = options?.advertiseElicitation ?? false
+    this.#onAvailableCommands = options?.onAvailableCommands
     this.#log = log
   }
 
@@ -270,6 +320,10 @@ export class AgentRuntime {
 
   get defaultThoughtLevel(): string | undefined {
     return this.#config.thoughtLevel ?? this.#currentThoughtLevel
+  }
+
+  get availableCommands(): AvailableCommand[] {
+    return this.#availableCommands.map((cmd) => ({ ...cmd }))
   }
 
   /**
@@ -571,6 +625,9 @@ export class AgentRuntime {
     const turn = { label: input.session, sessionId: session.sessionId, controller }
     this.#activeTurns.set(input.session, turn)
     this.#permissions.set(session.sessionId, input.permission)
+    if (input.elicitation) {
+      this.#elicitations.set(session.sessionId, input.elicitation)
+    }
 
     let emittedOutput = false
     const useFallback = fresh && !input.newSession && input.fallbackPrompt !== undefined
@@ -616,7 +673,12 @@ export class AgentRuntime {
             }
             return
           }
-          if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
+          if (
+            update?.sessionUpdate === "tool_call" ||
+            update?.sessionUpdate === "tool_call_update" ||
+            update?.sessionUpdate === "plan" ||
+            update?.sessionUpdate === "plan_update"
+          ) {
             emittedOutput = true
           }
           this.#forward(update, input.onEvent)
@@ -656,6 +718,9 @@ export class AgentRuntime {
       input.signal?.removeEventListener("abort", onAbort)
       if (this.#permissions.get(session.sessionId) === input.permission) {
         this.#permissions.delete(session.sessionId)
+      }
+      if (input.elicitation && this.#elicitations.get(session.sessionId) === input.elicitation) {
+        this.#elicitations.delete(session.sessionId)
       }
       if (this.#activeTurns.get(input.session) === turn) {
         this.#activeTurns.delete(input.session)
@@ -702,6 +767,31 @@ export class AgentRuntime {
         })
         return
       }
+      case "plan": {
+        if (!Array.isArray(update.entries)) return
+        onEvent({
+          type: "plan",
+          planId: "default",
+          entries: update.entries,
+        })
+        return
+      }
+      case "plan_update": {
+        const plan = update.plan
+        if (!plan || typeof plan !== "object") return
+        const planId = typeof plan.planId === "string" && plan.planId ? plan.planId : "default"
+        if (plan.type === "items" && Array.isArray(plan.entries)) {
+          onEvent({ type: "plan", planId, entries: plan.entries })
+        } else if (plan.type === "markdown" && typeof plan.content === "string") {
+          onEvent({ type: "plan", planId, markdown: plan.content })
+        }
+        return
+      }
+      case "plan_removed": {
+        const planId = typeof update.planId === "string" && update.planId ? update.planId : "default"
+        onEvent({ type: "plan", planId, removed: true })
+        return
+      }
       default:
         return
     }
@@ -739,6 +829,20 @@ export class AgentRuntime {
           const handler = this.#permissions.get(request.sessionId)
           if (handler) return handler(request)
           return this.#config.permission === "deny" ? "deny" : "allow"
+        },
+        ...(this.#advertiseElicitation
+          ? {
+              onElicitation: async (request: ElicitationRequest): Promise<ElicitationResponse> => {
+                const sessionId =
+                  "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : undefined
+                const handler = sessionId ? this.#elicitations.get(sessionId) : undefined
+                if (handler) return handler(request)
+                return { action: "decline" }
+              },
+            }
+          : {}),
+        onAvailableCommands: (_sessionId, commands) => {
+          this.#captureAvailableCommands(commands)
         },
         onLog: (level, message) => this.#log(level, `[${this.name}] ${message}`),
       })
@@ -803,13 +907,26 @@ export class AgentRuntime {
     }
 
     const systemPrompt = this.#systemPrompt(connection)
+    const additionalDirectories = this.#additionalDirectories(connection)
 
     if (!existing && !forceNew && persist) {
-      const resumed = await this.#tryResumeSession(connection, label, cwd, systemPrompt, model, thoughtLevel)
+      const resumed = await this.#tryResumeSession(
+        connection,
+        label,
+        cwd,
+        systemPrompt,
+        additionalDirectories,
+        model,
+        thoughtLevel,
+      )
       if (resumed) return { session: resumed, fresh: false }
     }
 
-    const created = await connection.newSession({ cwd, ...(systemPrompt ? { systemPrompt } : {}) })
+    const created = await connection.newSession({
+      cwd,
+      ...(systemPrompt ? { systemPrompt } : {}),
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    })
     const configOptions = asConfigOptions((created as { configOptions?: unknown }).configOptions)
     const option = modelConfigOption(configOptions)
     const thoughtOpt = thoughtLevelConfigOption(configOptions)
@@ -835,6 +952,7 @@ export class AgentRuntime {
     label: string,
     cwd: string,
     systemPrompt: { mode: "append"; content: ContentBlock[] } | undefined,
+    additionalDirectories: string[] | undefined,
     model: string | undefined,
     thoughtLevel: string | undefined,
   ): Promise<SessionState | undefined> {
@@ -845,7 +963,11 @@ export class AgentRuntime {
     const canLoad = supportsSessionLoad(connection.init)
     if (!canResume && !canLoad) return undefined
 
-    const sessionOptions = { cwd, ...(systemPrompt ? { systemPrompt } : {}) }
+    const sessionOptions = {
+      cwd,
+      ...(systemPrompt ? { systemPrompt } : {}),
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    }
     let response: { configOptions?: SessionConfigOption[] | null; [key: string]: unknown } | undefined
     let methodUsed: "session/resume" | "session/load" = canResume ? "session/resume" : "session/load"
 
@@ -1000,6 +1122,37 @@ export class AgentRuntime {
     return { mode: "append", content: [{ type: "text", text }] }
   }
 
+  #additionalDirectories(connection: AcpConnection): string[] | undefined {
+    if (!supportsAdditionalDirectories(connection.init)) return undefined
+    const dirs: string[] = []
+    for (const dir of this.#config.additionalDirectories ?? []) {
+      const trimmed = dir.trim()
+      if (trimmed && !dirs.includes(trimmed)) dirs.push(trimmed)
+    }
+    if (this.#skillsDir && !dirs.includes(this.#skillsDir)) {
+      dirs.push(this.#skillsDir)
+    }
+    return dirs.length > 0 ? dirs : undefined
+  }
+
+  #captureAvailableCommands(commands: AvailableCommand[]): void {
+    const normalized: AvailableCommand[] = []
+    for (const cmd of commands) {
+      const name = typeof cmd?.name === "string" ? cmd.name.trim().replace(/^\/+/, "") : ""
+      if (!name) continue
+      normalized.push({
+        name,
+        description: typeof cmd.description === "string" ? cmd.description : "",
+        ...(cmd.input ? { input: cmd.input } : {}),
+      })
+    }
+    const prevKey = JSON.stringify(this.#availableCommands)
+    const nextKey = JSON.stringify(normalized)
+    if (prevKey === nextKey) return
+    this.#availableCommands = normalized
+    this.#onAvailableCommands?.(this.availableCommands)
+  }
+
   #cacheKey(): string {
     return JSON.stringify({
       command: this.#config.command,
@@ -1022,6 +1175,7 @@ export class AgentRuntime {
       currentThoughtLevel: this.#currentThoughtLevel,
       thoughtLevels: this.#thoughtLevelOptions,
       thoughtLevelsByModel,
+      ...(this.#availableCommands.length > 0 ? { availableCommands: this.#availableCommands } : {}),
     }
   }
 
@@ -1036,6 +1190,9 @@ export class AgentRuntime {
     for (const [model, levels] of Object.entries(cached.thoughtLevelsByModel)) {
       this.#thoughtLevelsByModel.set(model, levels.map((item) => ({ ...item })))
     }
+    if (Array.isArray(cached.availableCommands) && cached.availableCommands.length > 0) {
+      this.#captureAvailableCommands(cached.availableCommands)
+    }
   }
 }
 
@@ -1048,6 +1205,7 @@ interface CachedModelDiscovery {
   currentThoughtLevel?: string
   thoughtLevels: ModelOption[]
   thoughtLevelsByModel: Record<string, ModelOption[]>
+  availableCommands?: AvailableCommand[]
 }
 
 const MODEL_CACHE_PATH = join(homedir(), ".cache", "opencode-acp", "models.json")
@@ -1177,6 +1335,16 @@ function supportsSessionLoad(init: InitializeResult | undefined): boolean {
   if (agentCaps?.loadSession === true) return true
   const sessionCaps = agentCaps?.sessionCapabilities as Record<string, unknown> | undefined
   return sessionCaps?.load !== undefined && sessionCaps?.load !== null
+}
+
+function supportsAdditionalDirectories(init: InitializeResult | undefined): boolean {
+  const agentCaps = init?.agentCapabilities as Record<string, unknown> | undefined
+  const sessionCaps = agentCaps?.sessionCapabilities as Record<string, unknown> | undefined
+  if (sessionCaps?.additionalDirectories !== undefined && sessionCaps?.additionalDirectories !== null) {
+    return true
+  }
+  const snakeSessionCaps = agentCaps?.session_capabilities as Record<string, unknown> | undefined
+  return snakeSessionCaps?.additionalDirectories !== undefined && snakeSessionCaps?.additionalDirectories !== null
 }
 
 function asConfigOptions(value: unknown): SessionConfigOption[] | undefined {

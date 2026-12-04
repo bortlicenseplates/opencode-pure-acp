@@ -18,6 +18,12 @@ export interface AcpAgentConfig {
   models?: string[]
   /** Default ACP thinking / effort level value to select for sessions. */
   thoughtLevel?: string
+  /** Extra directories to pass via ACP `additionalDirectories` when supported. */
+  additionalDirectories?: string[]
+  /** Override global OpenCode skill mirroring for this agent. */
+  skills?: boolean
+  /** Override global ACP slash-command registration for this agent. */
+  commands?: boolean
 }
 
 export interface AcpProviderConfig {
@@ -40,6 +46,12 @@ export interface AcpConfig {
   sessionTtlMs?: number
   /** Optional custom path for persisted session state (defaults to ~/.cache/opencode-acp/sessions.json). */
   sessionStorePath?: string
+  /** Mirror OpenCode skills into ACP `additionalDirectories` (`true`, `false`, or an allowlist of skill IDs). */
+  skills?: boolean | string[]
+  /** Register advertised ACP slash commands in OpenCode's command palette (default true). */
+  commands?: boolean
+  /** Advertise ACP form elicitation and route `elicitation/create` to OpenCode's question UI (default true). */
+  elicitation?: boolean
   provider: AcpProviderConfig
 }
 
@@ -72,6 +84,9 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
   const rawSessionStorePath = options?.sessionStorePath ?? file.sessionStorePath
   const sessionStorePath =
     typeof rawSessionStorePath === "string" && rawSessionStorePath.trim() ? expand(rawSessionStorePath.trim()) : undefined
+  const skills = parseSkillsOption(options?.skills ?? file.skills)
+  const commands = booleanValue(options?.commands ?? file.commands, true)
+  const elicitation = booleanValue(options?.elicitation ?? file.elicitation, true)
 
   const names = Object.keys(rawAgents)
   if (names.length === 0) {
@@ -108,6 +123,9 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
     modelCacheTtlMs,
     sessionTtlMs,
     ...(sessionStorePath ? { sessionStorePath } : {}),
+    skills,
+    commands,
+    elicitation,
     provider,
   }
 }
@@ -142,6 +160,9 @@ function normalizeAgent(name: string, raw: unknown, fallbackPermission: Permissi
 
   const rawThoughtLevel = raw.thoughtLevel ?? raw.thinking ?? raw.thinkingLevel ?? raw.reasoningEffort
   const thoughtLevel = typeof rawThoughtLevel === "string" && rawThoughtLevel.trim() ? rawThoughtLevel.trim() : undefined
+  const additionalDirectories = Array.isArray(raw.additionalDirectories)
+    ? raw.additionalDirectories.map((value) => expand(String(value).trim())).filter(Boolean)
+    : undefined
 
   return {
     name,
@@ -155,6 +176,9 @@ function normalizeAgent(name: string, raw: unknown, fallbackPermission: Permissi
     ...(typeof raw.model === "string" && raw.model.trim() ? { model: raw.model.trim() } : {}),
     ...(Array.isArray(raw.models) ? { models: raw.models.map(String).filter((value) => value.trim()) } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    ...(typeof raw.skills === "boolean" ? { skills: raw.skills } : {}),
+    ...(typeof raw.commands === "boolean" ? { commands: raw.commands } : {}),
   }
 }
 
@@ -172,6 +196,14 @@ function readConfigFile(): Record<string, any> {
 function parsePermission(value: unknown): PermissionPolicy | undefined {
   if (value === "allow" || value === "deny" || value === "opencode") return value
   return undefined
+}
+
+function parseSkillsOption(value: unknown): boolean | string[] {
+  if (typeof value === "boolean") return value
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean)
+  }
+  return true
 }
 
 function booleanValue(value: unknown, fallback: boolean): boolean {
