@@ -1,0 +1,1165 @@
+import { promises as fs } from "node:fs"
+import { fileURLToPath } from "node:url"
+import type {
+  JSONValue,
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3Content,
+  LanguageModelV3FinishReason,
+  LanguageModelV3GenerateResult,
+  LanguageModelV3Message,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+  LanguageModelV3StreamResult,
+  LanguageModelV3Usage,
+} from "@ai-sdk/provider"
+import type { AgentRegistry, PromptEvent, PromptImage } from "./agents"
+import { AcpAbortError, AcpRpcError, AcpTimeoutError, type PermissionRequest } from "./acp/protocol"
+
+export interface AcpProviderSdkOptions {
+  /** Working directory used for ACP sessions that do not configure their own cwd. */
+  cwd: string
+}
+
+export interface AcpProviderSdk {
+  languageModel(modelId: string): LanguageModelV3
+  chat(modelId: string): LanguageModelV3
+}
+
+interface ConversationState {
+  count: number
+  prefix: string
+}
+
+interface MappedToolCall {
+  toolName: string
+  title: string
+  input: Record<string, unknown>
+}
+
+interface TrackedTool {
+  id: string
+  toolName: string
+  title: string
+  kind?: string
+  inputJson: string
+  started: boolean
+  called: boolean
+  finished: boolean
+  rawInput?: unknown
+  rawOutput?: unknown
+  content?: unknown
+  locations?: Array<{ path: string; line?: number | null }>
+}
+
+const MAX_TOOL_OUTPUT_CHARS = 32_000
+const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "error", "cancelled", "canceled"])
+const ERROR_TOOL_STATUSES = new Set(["failed", "error", "cancelled", "canceled"])
+
+const ACTIVE_REGISTRIES_SYMBOL = Symbol.for("opencode-acp.activeRegistries")
+
+interface ActiveRegistryStore {
+  byCwd: Map<string, AgentRegistry>
+  latest?: AgentRegistry
+}
+
+function activeRegistryStore(): ActiveRegistryStore {
+  const host = globalThis as Record<PropertyKey, unknown>
+  let store = host[ACTIVE_REGISTRIES_SYMBOL] as ActiveRegistryStore | undefined
+  if (!store) {
+    store = { byCwd: new Map() }
+    host[ACTIVE_REGISTRIES_SYMBOL] = store
+  }
+  return store
+}
+
+export function registerActiveRegistry(cwd: string, registry: AgentRegistry): void {
+  const store = activeRegistryStore()
+  store.byCwd.set(cwd, registry)
+  store.latest = registry
+}
+
+function isRegistryLive(registry: AgentRegistry | undefined): registry is AgentRegistry {
+  return Boolean(registry && !registry.disposed && !registry.draining)
+}
+
+export function unregisterActiveRegistry(cwd: string, registry: AgentRegistry): void {
+  const store = activeRegistryStore()
+  if (store.byCwd.get(cwd) === registry) {
+    store.byCwd.delete(cwd)
+  }
+  if (store.latest === registry) {
+    store.latest = [...store.byCwd.values()].find((candidate) => isRegistryLive(candidate))
+  }
+}
+
+function resolveLiveRegistry(preferred: AgentRegistry, cwd: string): AgentRegistry | undefined {
+  if (isRegistryLive(preferred)) return preferred
+  const store = activeRegistryStore()
+  const forCwd = store.byCwd.get(cwd)
+  if (isRegistryLive(forCwd)) return forCwd
+  if (isRegistryLive(store.latest)) return store.latest
+  return undefined
+}
+
+/**
+ * Exposes configured ACP agents directly to OpenCode as an in-process AI SDK v3
+ * provider (`aisdk:opencode-acp`). Emits native reasoning, text, and
+ * provider-executed tool-call / tool-result stream parts without an HTTP proxy.
+ */
+export function createAcpProviderSdk(registry: AgentRegistry, options: AcpProviderSdkOptions): AcpProviderSdk {
+  const conversations = new Map<string, ConversationState>()
+  const makeModel = (modelId: string): LanguageModelV3 =>
+    new AcpLanguageModel(modelId, registry, options.cwd, conversations)
+  return {
+    languageModel: makeModel,
+    chat: makeModel,
+  }
+}
+
+export class AcpLanguageModel implements LanguageModelV3 {
+  readonly specificationVersion = "v3" as const
+  readonly provider = "acp"
+  readonly modelId: string
+  readonly supportedUrls: Record<string, RegExp[]> = {}
+
+  readonly #registry: AgentRegistry
+  readonly #cwd: string
+  readonly #conversations: Map<string, ConversationState>
+
+  constructor(
+    modelId: string,
+    registry: AgentRegistry,
+    cwd: string,
+    conversations: Map<string, ConversationState>,
+  ) {
+    this.modelId = modelId
+    this.#registry = registry
+    this.#cwd = cwd
+    this.#conversations = conversations
+  }
+
+  async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
+    const completionId = makeCompletionId()
+    const timestamp = new Date()
+    const registry = resolveLiveRegistry(this.#registry, this.#cwd)
+    if (!registry) {
+      const notice = "[ACP session interrupted: plugin was reloaded or disposed]"
+      return {
+        content: [{ type: "text", text: notice }],
+        finishReason: { unified: "stop", raw: "disposed" },
+        usage: estimateUsage("", notice),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    }
+
+    let activeRegistry = registry
+    let resolved = await this.#resolveTurn(activeRegistry, options)
+    const tools = new Map<string, TrackedTool>()
+    const content: LanguageModelV3Content[] = []
+
+    const runGenerate = async () =>
+      resolved.runtime.prompt({
+        prompt: resolved.prompt,
+        ...(resolved.fallbackPrompt ? { fallbackPrompt: resolved.fallbackPrompt } : {}),
+        ...(resolved.images.length > 0 ? { images: resolved.images } : {}),
+        ...(resolved.fallbackImages && resolved.fallbackImages.length > 0
+          ? { fallbackImages: resolved.fallbackImages }
+          : {}),
+        session: resolved.sessionLabel,
+        cwd: resolved.acpCwd,
+        newSession: resolved.newSession,
+        persist: !resolved.isAuxiliary,
+        model: resolved.acpModel,
+        thoughtLevel: resolved.effectiveThoughtLevel,
+        signal: options.abortSignal,
+        permission: resolved.permission,
+        onEvent: (event) => {
+          if (event.type === "tool") {
+            updateTrackedTool(tools, event)
+          }
+        },
+      })
+
+    try {
+      let outcome
+      try {
+        outcome = await runGenerate()
+      } catch (firstError) {
+        if (isDisposedError(firstError)) {
+          const replacement = resolveLiveRegistry(this.#registry, this.#cwd)
+          if (replacement && replacement !== activeRegistry) {
+            activeRegistry = replacement
+            resolved = await this.#resolveTurn(activeRegistry, options)
+            tools.clear()
+            outcome = await runGenerate()
+          } else {
+            throw firstError
+          }
+        } else {
+          throw firstError
+        }
+      }
+
+      if (!resolved.isAuxiliary) {
+        const nextConversation = {
+          count: options.prompt.length,
+          prefix: resolved.prefix,
+        }
+        this.#conversations.set(resolved.conversationKey, nextConversation)
+        await activeRegistry.sessionStore.setConversation(resolved.conversationKey, nextConversation)
+      }
+
+      if (outcome.thought) {
+        content.push({ type: "reasoning", text: outcome.thought })
+      }
+
+      for (const tracked of tools.values()) {
+        const finalCall = outcome.toolCalls.find((call) => call.id === tracked.id)
+        const finalStatus = (finalCall?.status ?? "completed").toLowerCase()
+        content.push({
+          type: "tool-call",
+          toolCallId: tracked.id,
+          toolName: tracked.toolName,
+          input: tracked.inputJson,
+          providerExecuted: true,
+          dynamic: true,
+        })
+        content.push({
+          type: "tool-result",
+          toolCallId: tracked.id,
+          toolName: tracked.toolName,
+          result: formatToolResult(tracked, finalStatus),
+          ...(ERROR_TOOL_STATUSES.has(finalStatus) ? { isError: true } : {}),
+          dynamic: true,
+        })
+      }
+
+      if (outcome.text) {
+        content.push({ type: "text", text: outcome.text })
+      }
+
+      return {
+        content,
+        finishReason: mapFinishReason(outcome.stopReason),
+        usage: estimateUsage(resolved.prompt, outcome.text, outcome.thought),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    } catch (error) {
+      const label = errorLabel(error)
+      const notice = `[ACP ${label}: ${errorMessage(error)}]`
+      console.error(`[opencode-acp/provider] ${errorMessage(error)}`)
+      return {
+        content: [{ type: "text", text: notice }],
+        finishReason: { unified: "stop", raw: label },
+        usage: estimateUsage(resolved.prompt, notice),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    } finally {
+      if (resolved.isAuxiliary) void resolved.runtime.reset(resolved.sessionLabel).catch(() => {})
+    }
+  }
+
+  async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const completionId = makeCompletionId()
+    const timestamp = new Date()
+    const modelId = this.modelId
+    const conversations = this.#conversations
+
+    const registry = resolveLiveRegistry(this.#registry, this.#cwd)
+    if (!registry) {
+      const notice = "[ACP session interrupted: plugin was reloaded or disposed]"
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        start(streamController) {
+          streamController.enqueue({ type: "stream-start", warnings: [] })
+          streamController.enqueue({ type: "response-metadata", id: completionId, timestamp, modelId })
+          streamController.enqueue({ type: "text-start", id: "text-1" })
+          streamController.enqueue({ type: "text-delta", id: "text-1", delta: notice })
+          streamController.enqueue({ type: "text-end", id: "text-1" })
+          streamController.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "disposed" },
+            usage: estimateUsage("", notice),
+          })
+          streamController.close()
+        },
+      })
+      return { stream }
+    }
+
+    const resolved = await this.#resolveTurn(registry, options)
+    const resolveForRegistry = (nextRegistry: AgentRegistry) => this.#resolveTurn(nextRegistry, options)
+    const preferredRegistry = this.#registry
+    const modelCwd = this.#cwd
+
+    const controller = new AbortController()
+    const onClientAbort = () => controller.abort()
+    if (options.abortSignal?.aborted) {
+      controller.abort()
+    } else {
+      options.abortSignal?.addEventListener("abort", onClientAbort, { once: true })
+    }
+
+    let closed = false
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start(streamController) {
+        const emit = (part: LanguageModelV3StreamPart) => {
+          if (closed) return
+          try {
+            streamController.enqueue(part)
+          } catch {
+            closed = true
+          }
+        }
+
+        let partSeq = 0
+        let activeTextId: string | undefined
+        let activeReasoningId: string | undefined
+        let streamedText = ""
+        let streamedThought = ""
+        let emittedAny = false
+        let emittedFinish = false
+        const tools = new Map<string, TrackedTool>()
+
+        const closeText = () => {
+          if (!activeTextId) return
+          emit({ type: "text-end", id: activeTextId })
+          activeTextId = undefined
+        }
+
+        const closeReasoning = () => {
+          if (!activeReasoningId) return
+          emit({ type: "reasoning-end", id: activeReasoningId })
+          activeReasoningId = undefined
+        }
+
+        const closeContentBlocks = () => {
+          closeReasoning()
+          closeText()
+        }
+
+        const emitFinish = (finishReason: LanguageModelV3FinishReason, usage: LanguageModelV3Usage) => {
+          if (emittedFinish || closed) return
+          emittedFinish = true
+          emit({ type: "finish", finishReason, usage })
+        }
+
+        const emitText = (delta: string) => {
+          if (!delta) return
+          emittedAny = true
+          closeReasoning()
+          if (!activeTextId) {
+            activeTextId = `text-${++partSeq}`
+            emit({ type: "text-start", id: activeTextId })
+          }
+          streamedText += delta
+          emit({ type: "text-delta", id: activeTextId, delta })
+        }
+
+        const emitReasoning = (delta: string) => {
+          if (!delta) return
+          emittedAny = true
+          closeText()
+          if (!activeReasoningId) {
+            activeReasoningId = `reasoning-${++partSeq}`
+            emit({ type: "reasoning-start", id: activeReasoningId })
+          }
+          streamedThought += delta
+          emit({ type: "reasoning-delta", id: activeReasoningId, delta })
+        }
+
+        const emitToolCallIfNeeded = (tracked: TrackedTool) => {
+          if (!tracked.started) {
+            emittedAny = true
+            closeContentBlocks()
+            tracked.started = true
+            emit({
+              type: "tool-input-start",
+              id: tracked.id,
+              toolName: tracked.toolName,
+              title: tracked.title,
+              providerExecuted: true,
+              dynamic: true,
+            })
+          }
+          if (!tracked.called) {
+            tracked.called = true
+            emit({ type: "tool-input-end", id: tracked.id })
+            emit({
+              type: "tool-call",
+              toolCallId: tracked.id,
+              toolName: tracked.toolName,
+              input: tracked.inputJson,
+              providerExecuted: true,
+              dynamic: true,
+            })
+          }
+        }
+
+        const emitToolResult = (tracked: TrackedTool, status: string) => {
+          if (tracked.finished) return
+          emitToolCallIfNeeded(tracked)
+          tracked.finished = true
+          emit({
+            type: "tool-result",
+            toolCallId: tracked.id,
+            toolName: tracked.toolName,
+            result: formatToolResult(tracked, status),
+            ...(ERROR_TOOL_STATUSES.has(status) ? { isError: true } : {}),
+            dynamic: true,
+          })
+        }
+
+        emit({ type: "stream-start", warnings: [] })
+        emit({ type: "response-metadata", id: completionId, timestamp, modelId })
+
+        void (async () => {
+          let activeRegistry = registry
+          let activeResolved = resolved
+
+          const runStreamPrompt = () =>
+            activeResolved.runtime.prompt({
+              prompt: activeResolved.prompt,
+              ...(activeResolved.fallbackPrompt ? { fallbackPrompt: activeResolved.fallbackPrompt } : {}),
+              ...(activeResolved.images.length > 0 ? { images: activeResolved.images } : {}),
+              ...(activeResolved.fallbackImages && activeResolved.fallbackImages.length > 0
+                ? { fallbackImages: activeResolved.fallbackImages }
+                : {}),
+              session: activeResolved.sessionLabel,
+              cwd: activeResolved.acpCwd,
+              newSession: activeResolved.newSession,
+              persist: !activeResolved.isAuxiliary,
+              model: activeResolved.acpModel,
+              thoughtLevel: activeResolved.effectiveThoughtLevel,
+              signal: controller.signal,
+              permission: activeResolved.permission,
+              onEvent: (event: PromptEvent) => {
+                if (closed) return
+                if (event.type === "text" && event.text) {
+                  emitText(event.text)
+                } else if (event.type === "thought" && event.text) {
+                  emitReasoning(event.text)
+                } else if (event.type === "tool") {
+                  const tracked = updateTrackedTool(tools, event)
+                  const status = event.status.toLowerCase()
+                  const isTerminal = TERMINAL_TOOL_STATUSES.has(status)
+                  const hasMetadata =
+                    tracked.rawInput !== undefined ||
+                    (tracked.locations !== undefined && tracked.locations.length > 0) ||
+                    (tracked.kind !== undefined && Boolean(tracked.title && tracked.title !== tracked.id))
+
+                  if (!tracked.called && (hasMetadata || isTerminal)) {
+                    emitToolCallIfNeeded(tracked)
+                  }
+
+                  if (isTerminal) {
+                    emitToolResult(tracked, status)
+                  }
+                }
+              },
+            })
+
+          try {
+            let outcome
+            try {
+              outcome = await runStreamPrompt()
+            } catch (firstError) {
+              if (!emittedAny && !closed && !controller.signal.aborted && isDisposedError(firstError)) {
+                const replacement = resolveLiveRegistry(preferredRegistry, modelCwd)
+                if (replacement && replacement !== activeRegistry) {
+                  activeRegistry = replacement
+                  activeResolved = await resolveForRegistry(replacement)
+                  outcome = await runStreamPrompt()
+                } else {
+                  throw firstError
+                }
+              } else {
+                throw firstError
+              }
+            }
+
+            if (!activeResolved.isAuxiliary) {
+              const nextConversation = {
+                count: options.prompt.length,
+                prefix: activeResolved.prefix,
+              }
+              conversations.set(activeResolved.conversationKey, nextConversation)
+              await activeRegistry.sessionStore.setConversation(activeResolved.conversationKey, nextConversation)
+            }
+
+            // Flush any tools that never emitted a terminal status update.
+            for (const tracked of tools.values()) {
+              if (!tracked.finished) {
+                const finalCall = outcome.toolCalls.find((call) => call.id === tracked.id)
+                emitToolResult(tracked, (finalCall?.status ?? "completed").toLowerCase())
+              }
+            }
+
+            if (outcome.thought) {
+              const thoughtRemainder = outcome.thought.startsWith(streamedThought)
+                ? outcome.thought.slice(streamedThought.length)
+                : ""
+              if (thoughtRemainder) emitReasoning(thoughtRemainder)
+            }
+            const textRemainder = outcome.text.startsWith(streamedText)
+              ? outcome.text.slice(streamedText.length)
+              : ""
+            if (textRemainder) emitText(textRemainder)
+
+            closeContentBlocks()
+            emitFinish(
+              mapFinishReason(outcome.stopReason),
+              estimateUsage(activeResolved.prompt, outcome.text, outcome.thought ?? streamedThought),
+            )
+          } catch (error) {
+            const message = errorMessage(error)
+            console.error(`[opencode-acp/provider] ${message}`)
+
+            for (const tracked of tools.values()) {
+              if (!tracked.finished) {
+                emitToolResult(tracked, error instanceof AcpTimeoutError ? "cancelled" : "failed")
+              }
+            }
+
+            // Finish cleanly with unified "stop" so OpenCode never crashes on an
+            // unknown finish reason or loops retrying a dead/reset ACP session.
+            const label = errorLabel(error)
+            const notice = `${streamedText ? "\n\n" : ""}[ACP ${label}: ${message}]`
+            if (!closed && !controller.signal.aborted) {
+              emitText(notice)
+              closeContentBlocks()
+              emitFinish(
+                { unified: "stop", raw: label },
+                estimateUsage(activeResolved.prompt, streamedText + notice, streamedThought),
+              )
+            }
+          } finally {
+            options.abortSignal?.removeEventListener("abort", onClientAbort)
+            if (activeResolved.isAuxiliary) void activeResolved.runtime.reset(activeResolved.sessionLabel).catch(() => {})
+            if (!closed && !emittedFinish && !controller.signal.aborted) {
+              closeContentBlocks()
+              emitFinish(
+                { unified: "stop", raw: "stop" },
+                estimateUsage(activeResolved.prompt, streamedText, streamedThought),
+              )
+            }
+            if (!closed) {
+              closed = true
+              try {
+                streamController.close()
+              } catch {
+                // stream already closed or cancelled
+              }
+            }
+          }
+        })()
+      },
+      cancel() {
+        closed = true
+        controller.abort()
+      },
+    })
+
+    return { stream }
+  }
+
+  async #resolveTurn(registry: AgentRegistry, options: LanguageModelV3CallOptions) {
+    const rawModel = this.modelId.trim() || registry.defaultAgent
+    const parsed = parseRequestedModel(rawModel)
+    if (!registry.names.includes(parsed.agent)) {
+      throw new Error(`Unknown ACP agent "${parsed.agent}". Configured agents: ${registry.names.join(", ")}`)
+    }
+
+    const runtime = registry.resolve(parsed.agent)
+    const acpModel = getHeader(options.headers, "x-acp-model") || parsed.model
+    if (acpModel && runtime.models.length > 0 && !runtime.models.some((option) => option.value === acpModel)) {
+      const values = runtime.models.map((option) => option.value).join(", ")
+      throw new Error(`Unknown ACP model "${acpModel}" for agent "${runtime.name}". Available: ${values}`)
+    }
+
+    const acpThoughtLevel = getHeader(options.headers, "x-acp-thought-level")
+    if (acpThoughtLevel) {
+      const availableLevels = runtime.thoughtLevelsForModel(acpModel)
+      if (availableLevels.length > 0 && !availableLevels.some((option) => option.value === acpThoughtLevel)) {
+        const values = availableLevels.map((option) => option.value).join(", ")
+        throw new Error(
+          `Unknown ACP thinking level "${acpThoughtLevel}" for agent "${runtime.name}"` +
+            `${acpModel ? ` (model ${acpModel})` : ""}. Available: ${values}`,
+        )
+      }
+      if (availableLevels.length === 0 && runtime.hasProbedThoughtLevels(acpModel)) {
+        throw new Error(
+          `ACP model "${acpModel ?? runtime.defaultModel ?? runtime.name}" on agent "${runtime.name}" does not support thinking levels.`,
+        )
+      }
+    }
+
+    const agent = registry.config.agents.find((item) => item.name === runtime.name)
+    const baseSessionLabel = getHeader(options.headers, "x-acp-session") || `provider:${runtime.name}`
+    const requestKind = getHeader(options.headers, "x-acp-kind") || "primary"
+    const isAuxiliary = requestKind !== "primary"
+    const turnId = makeCompletionId()
+    const sessionLabel = isAuxiliary ? `${baseSessionLabel}:${requestKind}:${turnId}` : baseSessionLabel
+    const conversationKey = `${runtime.name}:${baseSessionLabel}`
+
+    const acpCwd = agent?.cwd ?? this.#cwd
+    const messages = options.prompt
+    const prefix = conversationPrefix(messages)
+    let previous = isAuxiliary ? undefined : this.#conversations.get(conversationKey)
+    if (!isAuxiliary && !previous) {
+      const persisted = await registry.sessionStore.getConversation(conversationKey)
+      if (persisted) {
+        previous = { count: persisted.count, prefix: persisted.prefix }
+        this.#conversations.set(conversationKey, previous)
+      }
+    }
+    const hasLiveSession = runtime.hasSession(sessionLabel)
+    const hasPersistedSession =
+      !isAuxiliary && !hasLiveSession && typeof runtime.hasPersistedSession === "function"
+        ? await runtime.hasPersistedSession(sessionLabel, acpCwd)
+        : false
+    const canContinue =
+      !isAuxiliary &&
+      previous !== undefined &&
+      (hasLiveSession || hasPersistedSession) &&
+      previous.prefix === prefix &&
+      messages.length > previous.count
+    const newSession = !canContinue
+    const pending = canContinue && previous ? stripLeadingAssistant(messages.slice(previous.count)) : messages
+    const turnMessages = pending.length > 0 ? pending : messages.slice(-1)
+    const images = await extractImages(turnMessages)
+    const prompt = composePrompt(turnMessages)
+    if (!prompt.trim() && images.length === 0) {
+      throw new Error("Empty prompt")
+    }
+
+    let fallbackPrompt: string | undefined
+    let fallbackImages: PromptImage[] | undefined
+    if (canContinue) {
+      const fullPrompt = composePrompt(messages).trim()
+      if (fullPrompt) {
+        fallbackPrompt = fullPrompt
+        fallbackImages = await extractImages(messages)
+      }
+    }
+
+    const permission = async (_permissionRequest: PermissionRequest) =>
+      runtime.permission === "deny" ? ("deny" as const) : ("allow" as const)
+    const effectiveThoughtLevel = isAuxiliary ? undefined : acpThoughtLevel
+
+    return {
+      runtime,
+      acpModel,
+      acpCwd,
+      sessionLabel,
+      conversationKey,
+      isAuxiliary,
+      prefix,
+      newSession,
+      prompt: prompt.trim() || "See attached image(s).",
+      fallbackPrompt,
+      images,
+      fallbackImages,
+      permission,
+      effectiveThoughtLevel,
+    }
+  }
+}
+
+function updateTrackedTool(
+  tools: Map<string, TrackedTool>,
+  event: Extract<PromptEvent, { type: "tool" }>,
+): TrackedTool {
+  let tracked = tools.get(event.id)
+  if (!tracked) {
+    tracked = {
+      id: event.id,
+      toolName: "acp_tool",
+      title: event.title || event.kind || event.id,
+      ...(event.kind ? { kind: event.kind } : {}),
+      inputJson: "{}",
+      started: false,
+      called: false,
+      finished: false,
+    }
+    tools.set(event.id, tracked)
+  }
+
+  if (event.title && event.title !== event.id) tracked.title = event.title
+  if (event.kind) tracked.kind = event.kind
+  if (event.rawInput !== undefined) tracked.rawInput = event.rawInput
+  if (event.rawOutput !== undefined) tracked.rawOutput = event.rawOutput
+  if (event.content !== undefined) tracked.content = event.content
+  if (event.locations !== undefined) tracked.locations = event.locations
+
+  if (!tracked.started) {
+    const mapped = mapToolForTui(tracked)
+    tracked.toolName = mapped.toolName
+    tracked.title = mapped.title
+    tracked.inputJson = safeJsonStringify(mapped.input)
+  } else if (!tracked.called) {
+    const mapped = mapToolForTui(tracked)
+    tracked.inputJson = safeJsonStringify(mapped.input)
+  }
+
+  return tracked
+}
+
+/**
+ * Maps standard ACP ToolCall metadata (`kind`, `title`, `locations`, `content`)
+ * onto OpenCode's native TUI tool widgets without relying on vendor-specific
+ * `rawInput` schemas.
+ */
+function mapToolForTui(tracked: TrackedTool): MappedToolCall {
+  const kind = tracked.kind?.toLowerCase()
+  const title = tracked.title?.trim() || ""
+  const location = tracked.locations?.[0]
+  const path = location?.path ?? extractDiffPath(tracked.content)
+  const rawInput = isRecord(tracked.rawInput) ? tracked.rawInput : undefined
+
+  switch (kind) {
+    case "execute":
+      return {
+        toolName: "shell",
+        title: oneLine(title, 80) || "shell",
+        input: { command: title || "shell" },
+      }
+    case "read":
+      return {
+        toolName: "read",
+        title: title || (path ? `Read ${path}` : "Read"),
+        input: {
+          ...(path ? { path } : {}),
+          ...(typeof location?.line === "number" ? { offset: location.line } : {}),
+        },
+      }
+    case "edit":
+    case "delete":
+    case "move":
+      return {
+        toolName: "edit",
+        title: title || (path ? `Edit ${path}` : "Edit"),
+        input: { ...(path ? { path } : {}) },
+      }
+    case "fetch": {
+      const url = extractUrl(title) ?? title
+      return {
+        toolName: "webfetch",
+        title: oneLine(title, 80) || "WebFetch",
+        input: { ...(url ? { url } : {}) },
+      }
+    }
+    case "search":
+      return {
+        toolName: "grep",
+        title: oneLine(title, 80) || "Search",
+        input: {
+          ...(title ? { pattern: oneLine(title, 120) } : {}),
+          ...(path ? { path } : {}),
+        },
+      }
+    case "think":
+      return {
+        toolName: "subagent",
+        title: oneLine(title, 80) || "Subagent",
+        input: { ...(title ? { description: oneLine(title, 120) } : {}) },
+      }
+    default: {
+      const fallbackName = compactToolName(kind, title)
+      return {
+        toolName: fallbackName,
+        title: oneLine(title || fallbackName, 80),
+        input: sanitizeFallbackInput(rawInput, tracked.locations),
+      }
+    }
+  }
+}
+
+function extractDiffPath(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  for (const item of content) {
+    if (isRecord(item) && item.type === "diff" && typeof item.path === "string" && item.path.trim()) {
+      return item.path.trim()
+    }
+  }
+  return undefined
+}
+
+function extractUrl(text: string): string | undefined {
+  const match = text.match(/https?:\/\/\S+/)
+  return match?.[0]
+}
+
+function compactToolName(kind: string | undefined, title: string): string {
+  const cleanTitle = oneLine(title, 48)
+  if (cleanTitle && !cleanTitle.includes("/") && cleanTitle.length <= 32) return cleanTitle
+  if (kind && kind !== "other") return kind
+  if (cleanTitle) return cleanTitle.slice(0, 32)
+  return "acp_tool"
+}
+
+function sanitizeFallbackInput(
+  rawInput: Record<string, unknown> | undefined,
+  locations: Array<{ path: string; line?: number | null }> | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (rawInput) {
+    let count = 0
+    for (const [key, value] of Object.entries(rawInput)) {
+      if (value === undefined || value === null) continue
+      if (key === "kind" || key === "title") continue
+      if (++count > 6) break
+      if (typeof value === "string") {
+        out[key] = oneLine(value, 100)
+      } else if (typeof value === "number" || typeof value === "boolean") {
+        out[key] = value
+      } else if (Array.isArray(value)) {
+        out[key] = `[${value.length} items]`
+      } else {
+        out[key] = oneLine(safeJsonStringify(value), 100)
+      }
+    }
+  }
+  if (locations?.length && out.path === undefined && out.locations === undefined) {
+    out.locations = locations.slice(0, 3).map((loc) =>
+      typeof loc.line === "number" ? `${loc.path}:${loc.line}` : loc.path,
+    )
+  }
+  return out
+}
+
+function formatToolResult(tracked: TrackedTool, status: string): NonNullable<JSONValue> {
+  if (tracked.content !== undefined && tracked.content !== null) {
+    const extracted = extractToolContentText(tracked.content)
+    if (extracted) return truncateString(extracted)
+    const normalized = toJsonValue(tracked.content)
+    if (normalized !== null) return truncateJsonValue(normalized)
+  }
+  if (tracked.rawOutput !== undefined && tracked.rawOutput !== null) {
+    const cleanText = extractOutputText(tracked.rawOutput)
+    if (cleanText !== undefined) return truncateString(cleanText)
+    const normalized = toJsonValue(tracked.rawOutput)
+    if (normalized !== null) return truncateJsonValue(normalized)
+  }
+  return status === "completed" ? "" : `${tracked.title}: ${status}`
+}
+
+function extractOutputText(rawOutput: unknown): string | undefined {
+  if (typeof rawOutput === "string") return rawOutput
+  if (!isRecord(rawOutput)) return undefined
+  return firstString(rawOutput, ["output", "stdout", "content", "text", "result", "message"])
+}
+
+function extractToolContentText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content.map(extractToolContentText).filter(Boolean).join("\n")
+  }
+  if (!isRecord(content)) return ""
+  if (content.type === "content" && content.content !== undefined) {
+    return extractToolContentText(content.content)
+  }
+  if (content.type === "diff" && typeof content.path === "string") {
+    return `Edited ${content.path}`
+  }
+  if (content.type === "terminal" && typeof content.terminalId === "string") {
+    return `[terminal ${content.terminalId}]`
+  }
+  if (typeof content.text === "string") return content.text
+  return ""
+}
+
+function toJsonValue(value: unknown, depth = 0): JSONValue {
+  if (value === null || value === undefined) return null
+  if (typeof value === "string") return truncateString(value)
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value)
+  if (typeof value === "boolean") return value
+  if (depth >= 6) return truncateString(String(value))
+  if (Array.isArray(value)) {
+    return value.slice(0, 100).map((item) => toJsonValue(item, depth + 1))
+  }
+  if (typeof value === "object") {
+    const out: { [key: string]: JSONValue } = {}
+    let count = 0
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue
+      if (++count > 100) break
+      out[k] = toJsonValue(v, depth + 1)
+    }
+    return out
+  }
+  return truncateString(String(value))
+}
+
+function truncateJsonValue(value: NonNullable<JSONValue>): NonNullable<JSONValue> {
+  if (typeof value === "string") return truncateString(value)
+  try {
+    const text = JSON.stringify(value)
+    if (text.length <= MAX_TOOL_OUTPUT_CHARS) return value
+    return truncateString(text)
+  } catch {
+    return truncateString(String(value))
+  }
+}
+
+function truncateString(text: string): string {
+  if (text.length <= MAX_TOOL_OUTPUT_CHARS) return text
+  return `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n… [truncated ${text.length - MAX_TOOL_OUTPUT_CHARS} chars]`
+}
+
+const KNOWN_STOP_REASONS = new Set([
+  "end_turn",
+  "stop",
+  "max_tokens",
+  "length",
+  "refusal",
+  "content_filter",
+  "cancelled",
+  "canceled",
+  "max_turn_requests",
+])
+
+/**
+ * OpenCode treats `unified: "other"` as `"unknown"` and automatically retries
+ * the entire turn (`The provider response ended with an unknown finish reason`).
+ * Mirror OpenCode's built-in Claude Agent adapter by mapping only length and
+ * content-filter specially and defaulting all other stop reasons to `"stop"`.
+ */
+function mapFinishReason(stopReason: unknown): LanguageModelV3FinishReason {
+  const raw = typeof stopReason === "string" ? stopReason.trim() : ""
+  switch (raw) {
+    case "max_tokens":
+    case "length":
+      return { unified: "length", raw }
+    case "refusal":
+    case "content_filter":
+      return { unified: "content-filter", raw }
+    default: {
+      if (raw && !KNOWN_STOP_REASONS.has(raw)) {
+        console.warn(`[opencode-acp/provider] unknown ACP stopReason "${raw}"; mapping to "stop"`)
+      }
+      return { unified: "stop", raw: raw || "stop" }
+    }
+  }
+}
+
+async function extractImages(messages: LanguageModelV3Message[]): Promise<PromptImage[]> {
+  const images: PromptImage[] = []
+  for (const message of messages) {
+    if (message.role !== "user" || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (part.type !== "file") continue
+      const mime = typeof part.mediaType === "string" ? part.mediaType : ""
+      if (!mime.startsWith("image/")) continue
+      const encoded = await encodeFileDataToBase64(part.data)
+      if (encoded) {
+        images.push({ data: encoded, mimeType: mime })
+      }
+    }
+  }
+  return images
+}
+
+async function encodeFileDataToBase64(data: unknown): Promise<string | undefined> {
+  if (data instanceof Uint8Array) {
+    return Buffer.from(data).toString("base64")
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim()
+    if (!trimmed) return undefined
+    const dataUrl = trimmed.match(/^data:[^;]+;base64,(.+)$/s)
+    if (dataUrl) return dataUrl[1]
+    if (trimmed.startsWith("file://")) {
+      try {
+        const bytes = await fs.readFile(fileURLToPath(trimmed))
+        return bytes.toString("base64")
+      } catch {
+        return undefined
+      }
+    }
+    return trimmed
+  }
+  if (data instanceof URL) {
+    if (data.protocol === "file:") {
+      try {
+        const bytes = await fs.readFile(fileURLToPath(data))
+        return bytes.toString("base64")
+      } catch {
+        return undefined
+      }
+    }
+    if (data.protocol === "data:") {
+      const match = data.href.match(/^data:[^;]+;base64,(.+)$/s)
+      return match?.[1]
+    }
+  }
+  return undefined
+}
+
+function conversationPrefix(messages: LanguageModelV3Prompt): string {
+  const firstUser = messages.find((message) => message.role === "user")
+  if (firstUser) return `user:${messageText(firstUser).slice(0, 500)}`
+  const first = messages[0]
+  return first ? `${first.role}:${messageText(first).slice(0, 500)}` : ""
+}
+
+function stripLeadingAssistant(messages: LanguageModelV3Prompt): LanguageModelV3Message[] {
+  let index = 0
+  while (index < messages.length && messages[index]?.role === "assistant") index++
+  return index < messages.length ? messages.slice(index) : [...messages]
+}
+
+function composePrompt(messages: LanguageModelV3Message[]): string {
+  return messages
+    .map((message) => {
+      const text = messageText(message).trim()
+      return text ? `${message.role.toUpperCase()}:\n${text}` : ""
+    })
+    .filter(Boolean)
+    .join("\n\n")
+}
+
+function messageText(message: LanguageModelV3Message): string {
+  if (message.role === "system") return message.content
+  if (!Array.isArray(message.content)) return ""
+  return message.content
+    .map((part) => {
+      if (part.type === "text") return part.text
+      if (part.type === "file") {
+        if (part.mediaType?.startsWith("image/")) {
+          return `[attached image: ${part.filename ?? part.mediaType}]`
+        }
+        return `[file: ${part.filename ?? part.mediaType}]`
+      }
+      if (part.type === "tool-result") {
+        const output = part.output
+        let text = ""
+        if (output.type === "text" || output.type === "error-text") text = output.value
+        else if (output.type === "json" || output.type === "error-json") text = JSON.stringify(output.value)
+        else if (output.type === "content") {
+          text = output.value
+            .map((item) => (item.type === "text" ? item.text : `[${item.type}]`))
+            .filter(Boolean)
+            .join("\n")
+        }
+        return text.length > 500 ? `${text.slice(0, 500)}… [truncated]` : text
+      }
+      return ""
+    })
+    .filter(Boolean)
+    .join("\n")
+}
+
+interface ParsedModel {
+  agent: string
+  model?: string
+}
+
+/**
+ * OpenCode model ids use `<agent>::<acp model value>`, for example
+ * `opencode::anthropic/claude-opus-5`. The nested `::` keeps slash-containing
+ * ACP model ids intact while still fitting OpenCode's `provider/model` form.
+ */
+function parseRequestedModel(value: string): ParsedModel {
+  let model = value.trim()
+  if (model.startsWith("acp/")) model = model.slice(4)
+  const separator = model.indexOf("::")
+  if (separator === -1) return { agent: model }
+  const agent = model.slice(0, separator).trim()
+  const acpModel = model.slice(separator + 2).trim()
+  return acpModel ? { agent, model: acpModel } : { agent }
+}
+
+function getHeader(headers: Record<string, string | undefined> | undefined, name: string): string | undefined {
+  if (!headers) return undefined
+  const direct = headers[name]
+  if (typeof direct === "string" && direct.trim()) return direct.trim()
+  const lower = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower && typeof value === "string" && value.trim()) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
+function estimateUsage(prompt: string, completion: string, thought?: string): LanguageModelV3Usage {
+  const promptTokens = Math.max(1, Math.ceil(prompt.length / 4))
+  const textTokens = completion.length > 0 ? Math.max(1, Math.ceil(completion.length / 4)) : 0
+  const reasoningTokens = thought && thought.length > 0 ? Math.max(1, Math.ceil(thought.length / 4)) : 0
+  const completionTokens = Math.max(1, textTokens + reasoningTokens)
+  return {
+    inputTokens: {
+      total: promptTokens,
+      noCache: promptTokens,
+      cacheRead: 0,
+      cacheWrite: 0,
+    },
+    outputTokens: {
+      total: completionTokens,
+      text: textTokens,
+      reasoning: reasoningTokens,
+    },
+  }
+}
+
+function firstString(record: Record<string, unknown> | undefined, keys: string[]): string | undefined {
+  if (!record) return undefined
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+  return undefined
+}
+
+function oneLine(text: string, maxLen: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim()
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return "{}"
+  }
+}
+
+function isDisposedError(error: unknown): boolean {
+  const msg = errorMessage(error)
+  return msg.includes("has been disposed") || msg.includes("was disposed while") || msg.includes("ACP connection disposed")
+}
+
+function isConnectionError(error: unknown): boolean {
+  const msg = errorMessage(error)
+  return (
+    msg.includes("ACP agent exited") ||
+    msg.includes("ACP connection is closed") ||
+    msg.includes("ACP agent is not running") ||
+    msg.includes("ACP agent stdout closed") ||
+    msg.includes("EPIPE")
+  )
+}
+
+function errorLabel(error: unknown): string {
+  if (error instanceof AcpTimeoutError) return "timeout"
+  if (error instanceof AcpAbortError || isDisposedError(error) || isConnectionError(error)) return "disconnected"
+  if (error instanceof AcpRpcError) return "rpc-error"
+  return "error"
+}
+
+function makeCompletionId(): string {
+  return `acp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

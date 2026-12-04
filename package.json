@@ -1,0 +1,22 @@
+{
+  "name": "opencode-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Connect OpenCode to other Agent Client Protocol (ACP) agents",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "devDependencies": {
+    "@opencode/plugin": "2.4.3",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1"
+  }
+}
