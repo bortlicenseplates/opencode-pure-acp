@@ -166,7 +166,7 @@ describe("ACP standard features (no MCP)", () => {
   })
 
   test("end-to-end stdio ACP agent receives additionalDirectories, advertises slash commands, streams plans, and completes elicitation", async () => {
-    const dir = await fs.mkdtemp(join(tmpdir(), "opencode-acp-features-"))
+    const dir = await fs.mkdtemp(join(tmpdir(), "opencode-pure-acp-features-"))
     const scriptPath = join(dir, "fake-agent.cjs")
     const recordPath = join(dir, "recorded.json")
 

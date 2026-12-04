@@ -44,7 +44,7 @@ export interface AcpConfig {
   modelCacheTtlMs?: number
   /** How long in milliseconds to persist ACP session IDs on disk for resume across reloads/restarts (0 disables). */
   sessionTtlMs?: number
-  /** Optional custom path for persisted session state (defaults to ~/.cache/opencode-acp/sessions.json). */
+  /** Optional custom path for persisted session state (defaults to ~/.cache/opencode-pure-acp/sessions.json). */
   sessionStorePath?: string
   /** Mirror OpenCode skills into ACP `additionalDirectories` (`true`, `false`, or an allowlist of skill IDs). */
   skills?: boolean | string[]

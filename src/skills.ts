@@ -78,7 +78,7 @@ export async function mirrorOpenCodeSkills(
 
   const base = options?.parentDir ?? tmpdir()
   await fs.mkdir(base, { recursive: true })
-  const root = await fs.mkdtemp(join(base, "opencode-acp-skills-"))
+  const root = await fs.mkdtemp(join(base, "opencode-pure-acp-skills-"))
   const skillsRoot = join(root, ".agents", "skills")
 
   try {

@@ -824,7 +824,7 @@ export class AgentRuntime {
         args: this.#config.args,
         env: this.#config.env,
         ...(this.#config.cwd ? { cwd: this.#config.cwd } : {}),
-        clientInfo: { name: "opencode-acp", title: "OpenCode ACP bridge", version: "0.1.0" },
+        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.1.0" },
         onPermission: async (request) => {
           const handler = this.#permissions.get(request.sessionId)
           if (handler) return handler(request)
@@ -1208,7 +1208,7 @@ interface CachedModelDiscovery {
   availableCommands?: AvailableCommand[]
 }
 
-const MODEL_CACHE_PATH = join(homedir(), ".cache", "opencode-acp", "models.json")
+const MODEL_CACHE_PATH = join(homedir(), ".cache", "opencode-pure-acp", "models.json")
 
 async function readModelCache(key: string, ttlMs: number): Promise<CachedModelDiscovery | undefined> {
   try {

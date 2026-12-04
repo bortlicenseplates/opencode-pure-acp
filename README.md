@@ -1,9 +1,10 @@
-# opencode-acp
+# opencode-pure-acp
 
-Lets OpenCode act as an **ACP client**, delegating work to other
-[Agent Client Protocol](https://agentclientprotocol.com) agents such as Claude
-Code, Gemini CLI, Antigravity (`agy`), or another OpenCode instance. Powered by
-the official `@agentclientprotocol/sdk`.
+Pure **Agent Client Protocol (ACP)** client plugin for OpenCode — no MCP bridge,
+no agent tool overrides. Lets OpenCode talk to standard
+[ACP](https://agentclientprotocol.com) agents such as Claude Code, Gemini CLI,
+Antigravity (`agy`), or another OpenCode instance, powered by the official
+`@agentclientprotocol/sdk`.
 
 The plugin registers an `acp` tool namespace in the OpenCode server:
 
@@ -30,17 +31,23 @@ An ACP-speaking command. Examples:
 
 ## Installation
 
-Clone into OpenCode's plugins directory and install dependencies:
+Install via OpenCode's plugin CLI:
 
 ```sh
-git clone https://github.com/bortlicenseplates/opencode-acp.git ~/.config/opencode/plugins/opencode-acp
-cd ~/.config/opencode/plugins/opencode-acp
+opencode plugin add github:bortlicenseplates/opencode-pure-acp
+```
+
+Or clone directly into OpenCode's plugins directory:
+
+```sh
+git clone https://github.com/bortlicenseplates/opencode-pure-acp.git ~/.config/opencode/plugins/opencode-pure-acp
+cd ~/.config/opencode/plugins/opencode-pure-acp
 npm install
 ```
 
 ## Configuration
 
-Once installed in `~/.config/opencode/plugins/opencode-acp`, the plugin is
+Once installed in `~/.config/opencode/plugins/opencode-pure-acp`, the plugin is
 auto-discovered. Configure it in `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
@@ -48,7 +55,7 @@ auto-discovered. Configure it in `~/.config/opencode/opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "./plugins/opencode-acp",
+      "package": "./plugins/opencode-pure-acp",
       "options": {
         "defaultAgent": "claude",
         "permission": "allow",
@@ -106,7 +113,7 @@ Global options sitting next to `agents`:
 - `discoverModels` — set to `false` to skip startup model/thinking-level discovery and expose only `acp/<agent>`.
 - `modelCacheTtlMs` — cache TTL in ms for discovered models and thinking levels (default 24h; `0` disables).
 - `sessionTtlMs` — how long in ms to persist ACP session IDs and conversation offsets on disk for `session/resume` across plugin reloads and restarts (default 7d; `0` disables).
-- `sessionStorePath` — optional custom path for persisted session state (defaults to `~/.cache/opencode-acp/sessions.json`).
+- `sessionStorePath` — optional custom path for persisted session state (defaults to `~/.cache/opencode-pure-acp/sessions.json`).
 - `skills` — mirror OpenCode skills into a temporary `.agents/skills` directory passed via ACP `additionalDirectories` (`true` by default, `false` to disable, or an array of skill IDs to allowlist).
 - `commands` — register advertised ACP slash commands (`available_commands_update`) in OpenCode's palette as `/<agent>:<command>` (`true` by default).
 - `elicitation` — advertise standard ACP form elicitation (`elicitation/create`) and route structured agent questions to OpenCode's native `question` UI (`true` by default).
@@ -164,7 +171,7 @@ From an OpenCode session, just ask:
 ### ACP as a provider (normal models)
 
 The plugin registers each configured ACP agent as an in-process AI SDK v3
-provider (`aisdk:opencode-acp`) emitting native reasoning, text, and
+provider (`aisdk:opencode-pure-acp`) emitting native reasoning, text, and
 provider-executed tool-call / tool-result stream parts directly into OpenCode
 (no HTTP proxy). Models appear in `/models` in two forms:
 
@@ -189,7 +196,7 @@ Disable provider registration while keeping the `acp_*` tools with:
 {
   "plugins": [
     {
-      "package": "./plugins/opencode-acp",
+      "package": "./plugins/opencode-pure-acp",
       "options": {
         "provider": { "enabled": false }
       }
@@ -223,7 +230,7 @@ await tools.acp.cancel({ agent: "opencode", session: "review", reset: true })
 ### Direct CLI (no OpenCode model, own ACP session)
 
 ```sh
-cd ~/.config/opencode/plugins/opencode-acp
+cd ~/.config/opencode/plugins/opencode-pure-acp
 
 bun bin/acp.ts "Summarize this repo" --session review
 bun bin/acp.ts --agent opencode --file README.md "Critique this text"
@@ -245,11 +252,11 @@ when the text matches.
 ## Development
 
 ```sh
-cd ~/.config/opencode/plugins/opencode-acp
+cd ~/.config/opencode/plugins/opencode-pure-acp
 npm install
 npx tsc --noEmit
 bun test
 ```
 
-Plugin logs are prefixed with `[opencode-acp]` in
+Plugin logs are prefixed with `[opencode-pure-acp]` in
 `~/.local/share/opencode/log/opencode.log`.

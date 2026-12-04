@@ -1,14 +1,28 @@
 {
-  "name": "opencode-acp",
+  "name": "opencode-pure-acp",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Connect OpenCode to other Agent Client Protocol (ACP) agents",
+  "description": "Pure Agent Client Protocol (ACP) client plugin for OpenCode — no MCP bridge",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bortlicenseplates/opencode-pure-acp.git"
+  },
+  "homepage": "https://github.com/bortlicenseplates/opencode-pure-acp#readme",
+  "bugs": {
+    "url": "https://github.com/bortlicenseplates/opencode-pure-acp/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "acp",
+    "agent-client-protocol"
+  ],
   "exports": {
     ".": "./src/index.ts"
   },
   "files": [
     "src",
+    "bin",
     "README.md"
   ],
   "devDependencies": {

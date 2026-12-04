@@ -73,7 +73,7 @@ const MAX_TOOL_OUTPUT_CHARS = 32_000
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "error", "cancelled", "canceled"])
 const ERROR_TOOL_STATUSES = new Set(["failed", "error", "cancelled", "canceled"])
 
-const ACTIVE_REGISTRIES_SYMBOL = Symbol.for("opencode-acp.activeRegistries")
+const ACTIVE_REGISTRIES_SYMBOL = Symbol.for("opencode-pure-acp.activeRegistries")
 
 interface ActiveRegistryStore {
   byCwd: Map<string, AgentRegistry>
@@ -121,7 +121,7 @@ function resolveLiveRegistry(preferred: AgentRegistry, cwd: string): AgentRegist
 
 /**
  * Exposes configured ACP agents directly to OpenCode as an in-process AI SDK v3
- * provider (`aisdk:opencode-acp`). Emits native reasoning, text, and
+ * provider (`aisdk:opencode-pure-acp`). Emits native reasoning, text, and
  * provider-executed tool-call / tool-result stream parts without an HTTP proxy.
  */
 export function createAcpProviderSdk(registry: AgentRegistry, options: AcpProviderSdkOptions): AcpProviderSdk {
@@ -299,7 +299,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
     } catch (error) {
       const label = errorLabel(error)
       const notice = `[ACP ${label}: ${errorMessage(error)}]`
-      console.error(`[opencode-acp/provider] ${errorMessage(error)}`)
+      console.error(`[opencode-pure-acp/provider] ${errorMessage(error)}`)
       return {
         content: [{ type: "text", text: notice }],
         finishReason: { unified: "stop", raw: label },
@@ -590,7 +590,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             )
           } catch (error) {
             const message = errorMessage(error)
-            console.error(`[opencode-acp/provider] ${message}`)
+            console.error(`[opencode-pure-acp/provider] ${message}`)
 
             for (const tracked of tools.values()) {
               if (!tracked.finished) {
@@ -1056,7 +1056,7 @@ function mapFinishReason(stopReason: unknown): LanguageModelV3FinishReason {
       return { unified: "content-filter", raw }
     default: {
       if (raw && !KNOWN_STOP_REASONS.has(raw)) {
-        console.warn(`[opencode-acp/provider] unknown ACP stopReason "${raw}"; mapping to "stop"`)
+        console.warn(`[opencode-pure-acp/provider] unknown ACP stopReason "${raw}"; mapping to "stop"`)
       }
       return { unified: "stop", raw: raw || "stop" }
     }

@@ -23,7 +23,7 @@ interface StoreFile {
   conversations: Record<string, PersistedConversation>
 }
 
-export const DEFAULT_SESSION_STORE_PATH = join(homedir(), ".cache", "opencode-acp", "sessions.json")
+export const DEFAULT_SESSION_STORE_PATH = join(homedir(), ".cache", "opencode-pure-acp", "sessions.json")
 
 const writeQueues = new Map<string, Promise<void>>()
 let tempSeq = 0

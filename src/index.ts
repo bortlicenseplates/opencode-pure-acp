@@ -13,7 +13,7 @@ import { createAcpProviderSdk, registerActiveRegistry, unregisterActiveRegistry 
 import { mirrorOpenCodeSkills, type MirroredSkills } from "./skills"
 
 const PROVIDER_ID = "acp"
-const AISDK_PACKAGE_NAME = "opencode-acp"
+const AISDK_PACKAGE_NAME = "opencode-pure-acp"
 const AISDK_PACKAGE = `aisdk:${AISDK_PACKAGE_NAME}`
 
 interface ToolContextLike {
@@ -26,11 +26,11 @@ interface ToolContextLike {
 }
 
 export default {
-  id: "opencode-acp",
+  id: "opencode-pure-acp",
   async setup(ctx) {
     const config = loadConfig(ctx.options)
     const isAcpChild = process.env.OPENCODE_ACP_CLIENT === "1"
-    const log = (message: string) => console.log(`[opencode-acp] ${message}`)
+    const log = (message: string) => console.log(`[opencode-pure-acp] ${message}`)
 
     let mirroredSkills: MirroredSkills = { skillIds: new Set<string>(), mirroredCount: 0, dispose: async () => {} }
     if (!isAcpChild && config.skills !== false) {
@@ -61,7 +61,7 @@ export default {
     const registry = new AgentRegistry(
       config,
       (level, message) => {
-        const line = `[opencode-acp] ${message}`
+        const line = `[opencode-pure-acp] ${message}`
         if (level === "error") console.error(line)
         else if (level === "warn") console.warn(line)
         else console.log(line)

@@ -82,7 +82,7 @@ afterEach(async () => {
 
 describe("ACP provider SDK", () => {
   test("hot-reload falls back to newly registered active registry after old registry is disposed", async () => {
-    const cwd = "/tmp/opencode-acp-hot-reload-test"
+    const cwd = "/tmp/opencode-pure-acp-hot-reload-test"
     const first = makeFakeRegistry(["agy"], async (agent, input) => ({
       agent,
       session: input.session,
