@@ -33,6 +33,7 @@ export interface TerminalCreateInput {
 export class TerminalManager {
   #next = 1
   #terminals = new Map<string, Terminal>()
+  #releasedSnapshots = new Map<string, { output: string; truncated: boolean; exitStatus?: ExitStatus }>()
 
   create(input: TerminalCreateInput): { terminalId: string } {
     const terminalId = `term_${this.#next++}_${Math.random().toString(36).slice(2, 8)}`
@@ -92,6 +93,19 @@ export class TerminalManager {
     }
   }
 
+  /** Non-throwing read of live or recently released terminal output for UI rendering. */
+  peek(terminalId: string): { output: string; truncated: boolean; exitStatus?: ExitStatus } | undefined {
+    const terminal = this.#terminals.get(terminalId)
+    if (terminal) {
+      return {
+        output: terminal.buffer,
+        truncated: terminal.truncated,
+        ...(terminal.status ? { exitStatus: terminal.status } : {}),
+      }
+    }
+    return this.#releasedSnapshots.get(terminalId)
+  }
+
   async waitForExit(terminalId: string): Promise<ExitStatus> {
     return this.#require(terminalId).exit
   }
@@ -105,11 +119,23 @@ export class TerminalManager {
     const terminal = this.#terminals.get(terminalId)
     if (!terminal) return
     this.#signal(terminal, "SIGTERM")
+    // Keep a bounded snapshot so embedded terminal tool results can still display output after release.
+    const snapshotOutput = terminal.buffer.length > 32_000 ? terminal.buffer.slice(-32_000) : terminal.buffer
+    this.#releasedSnapshots.set(terminalId, {
+      output: snapshotOutput,
+      truncated: terminal.truncated || terminal.buffer.length > 32_000,
+      ...(terminal.status ? { exitStatus: terminal.status } : {}),
+    })
+    if (this.#releasedSnapshots.size > 64) {
+      const oldest = this.#releasedSnapshots.keys().next().value
+      if (oldest) this.#releasedSnapshots.delete(oldest)
+    }
     this.#terminals.delete(terminalId)
   }
 
   dispose(): void {
     for (const terminalId of [...this.#terminals.keys()]) this.release(terminalId)
+    this.#releasedSnapshots.clear()
   }
 
   #require(terminalId: string): Terminal {

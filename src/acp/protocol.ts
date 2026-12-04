@@ -92,7 +92,7 @@ export interface ModelOption {
   description?: string
 }
 
-export type PermissionOutcome = "allow" | "deny" | "cancelled"
+export type PermissionOutcome = "allow" | "deny" | "cancelled" | { optionId: string }
 
 /**
  * ACP exposes models as a session config option. OpenCode uses `id: "model"`,
@@ -103,6 +103,18 @@ export function modelConfigOption(options: SessionConfigOption[] | undefined): S
   return (
     options.find((option) => option.category === "model" && option.type === "select") ??
     options.find((option) => option.id === "model" && option.type === "select")
+  )
+}
+
+/**
+ * ACP exposes interaction/runtime mode as a session config option with
+ * `category: "mode"` (or `id: "mode"`).
+ */
+export function modeConfigOption(options: SessionConfigOption[] | undefined): SessionConfigOption | undefined {
+  if (!Array.isArray(options)) return undefined
+  return (
+    options.find((option) => option.category === "mode" && option.type === "select") ??
+    options.find((option) => option.id === "mode" && option.type === "select")
   )
 }
 

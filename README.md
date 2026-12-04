@@ -31,7 +31,13 @@ An ACP-speaking command. Examples:
 
 ## Installation
 
-Install via OpenCode's plugin CLI:
+Install via OpenCode's plugin CLI (from npm or GitHub):
+
+```sh
+opencode plugin add opencode-pure-acp
+```
+
+Or from GitHub:
 
 ```sh
 opencode plugin add github:bortlicenseplates/opencode-pure-acp
@@ -101,22 +107,28 @@ plugin options. With no configuration at all, the plugin offers a single
 | `model` | ACP model value to select for every new session. |
 | `models` | Optional allow-list of advertised model values to expose for this agent. |
 | `thoughtLevel` | Default ACP thinking / effort level value for sessions (aliases: `thinking`, `thinkingLevel`, `reasoningEffort`). |
+| `mode` | Default ACP session mode value (via `category: "mode"` configOption or `session/set_mode`). |
 | `additionalDirectories` | Extra directories passed via ACP `additionalDirectories` when the agent advertises support. |
+| `allowPathsOutsideCwd` | Allow agent `fs/read_text_file` & `fs/write_text_file` outside session roots (`true` by default; set `false` to sandbox). |
+| `steerMode` | Mid-turn steering behavior: `auto` (default, steers when requested without cancelling subagents), `steer` (always steer), or `queue` (always queue). |
 | `skills` | Override global OpenCode skill mirroring for this agent (`true` or `false`). |
 | `commands` | Override global ACP slash-command registration for this agent (`true` or `false`). |
 
 Global options sitting next to `agents`:
 
 - `permission` — fallback permission policy for agents that don't set one.
-- `timeout` — prompt inactivity timeout in ms (default 10 minutes; `0` disables).
+- `timeout` — prompt inactivity timeout in ms (default 10 minutes; `0` disables; automatically paused while waiting on user permission or elicitation prompts).
 - `maxTimeout` — optional hard wall-clock cap per turn in ms (`0` disables).
 - `discoverModels` — set to `false` to skip startup model/thinking-level discovery and expose only `acp/<agent>`.
 - `modelCacheTtlMs` — cache TTL in ms for discovered models and thinking levels (default 24h; `0` disables).
 - `sessionTtlMs` — how long in ms to persist ACP session IDs and conversation offsets on disk for `session/resume` across plugin reloads and restarts (default 7d; `0` disables).
 - `sessionStorePath` — optional custom path for persisted session state (defaults to `~/.cache/opencode-pure-acp/sessions.json`).
+- `maxSessions` — maximum live idle ACP sessions kept open per agent before LRU eviction via `session/close` (default `20`; `0` disables).
+- `maxReplayChars` — character budget for fallback history replay when starting a fresh ACP session, preserving the latest user turn verbatim (default `48000`; `0` disables).
 - `skills` — mirror OpenCode skills into a temporary `.agents/skills` directory passed via ACP `additionalDirectories` (`true` by default, `false` to disable, or an array of skill IDs to allowlist).
 - `commands` — register advertised ACP slash commands (`available_commands_update`) in OpenCode's palette as `/<agent>:<command>` (`true` by default).
-- `elicitation` — advertise standard ACP form elicitation (`elicitation/create`) and route structured agent questions to OpenCode's native `question` UI (`true` by default).
+- `elicitation` — advertise standard ACP form elicitation (`elicitation/create`) and route structured agent questions (including `qN`/`qN_other` forms and `interaction_*` permission questions) to OpenCode's native `question` UI (`true` by default).
+- `unsolicitedWake` — automatically wake idle OpenCode sessions when an ACP agent emits unsolicited background updates such as finishing subagents or scheduled wakes (`true` by default).
 
 ### Permission policies
 
@@ -133,18 +145,23 @@ Global options sitting next to `agents`:
 - `initialize` with `fs.readTextFile`, `fs.writeTextFile`, `terminal`, and
   `elicitation.form` capabilities
 - `session/new`, `session/resume` (with `session/load` fallback), `session/prompt`,
-  `session/cancel`, `session/set_config_option`, `session/close` (with `systemPrompt` and `additionalDirectories` when advertised)
-- `fs/read_text_file`, `fs/write_text_file`
+  `session/cancel`, `session/set_config_option`, `session/set_mode`, `session/close` (with `systemPrompt` and `additionalDirectories` when advertised)
+- `fs/read_text_file`, `fs/write_text_file` (with optional `allowPathsOutsideCwd: false` workspace root sandboxing)
 - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
-  `terminal/kill`, `terminal/release`
-- `session/request_permission`
-- `elicitation/create` (standard ACP form elicitation routed to OpenCode's native `question` UI)
+  `terminal/kill`, `terminal/release` (with embedded terminal output snapshots rendered in tool results)
+- `session/request_permission` (including `interaction_*` user-choice questions routed to OpenCode's `question` UI and `_meta` security warnings)
+- `elicitation/create` (standard ACP form elicitation routed to OpenCode's native `question` UI, with `qN`/`qN_other` folding and numeric ordering)
 - streamed `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
-  `tool_call_update`, `plan`, `plan_update`, `available_commands_update`, and `usage_update`
+  `tool_call_update`, `plan`, `plan_update`, `available_commands_update`, `current_mode_update`, and `usage_update`
+- unsolicited background wakeup buffering & auto-delivery for async subagents/tasks that outlive a `session/prompt` turn
+- mid-turn prompt steering (`delivery: "steer"`) without killing running subagents, plus automatic pause of inactivity timeouts while awaiting human input
+- native subagent/swarm (`invoke_subagent`, `swarm add`), `update_steps` checklist, diff preview, and terminal output rendering in OpenCode's TUI
+- native `/compact` hook forwarding to agents that advertise a `compact` slash command
+- image, audio, and embedded/linked document attachments (capability-gated)
 - OpenCode skill mirroring via standard ACP `additionalDirectories` (no MCP bridge)
 - ACP slash commands registered in OpenCode's command palette as `/<agent>:<command>`
 - graceful drain on plugin reload (in-flight turns finish on the old connection while new turns route to the reloaded plugin and resume the same ACP session)
-- automatic reconnect, resume, and history-replay fallback if the remote ACP process crashes or a saved session expires
+- automatic reconnect, resume, bounded history-replay fallback, and LRU idle session eviction
 
 Not implemented: URL-mode elicitation, MCP server injection/pass-through, and `authenticate`
 beyond the configured `authMethod`.

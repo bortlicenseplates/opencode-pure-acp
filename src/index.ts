@@ -5,11 +5,20 @@ import { AgentRegistry, type AgentRuntime, type PromptEvent, type PromptOutcome 
 import type { ElicitationRequest, ElicitationResponse, PermissionOutcome, PermissionRequest } from "./acp/protocol"
 import { loadConfig } from "./config"
 import {
+  answerToPermissionOutcome,
   answersToElicitationResponse,
+  extractPermissionSecurityWarnings,
   extractQuestionAnswers,
+  isUserInputPermissionRequest,
   translateElicitationForm,
+  translatePermissionQuestion,
 } from "./elicitation"
-import { createAcpProviderSdk, registerActiveRegistry, unregisterActiveRegistry } from "./provider"
+import {
+  ACP_UNSOLICITED_WAKE_TEXT,
+  createAcpProviderSdk,
+  registerActiveRegistry,
+  unregisterActiveRegistry,
+} from "./provider"
 import { mirrorOpenCodeSkills, type MirroredSkills } from "./skills"
 
 const PROVIDER_ID = "acp"
@@ -48,6 +57,9 @@ export default {
 
     let cleanedUp = false
     let commandReloadTimer: ReturnType<typeof setTimeout> | undefined
+    const knownProviderSessions = new Set<string>()
+    const pendingSteers = new Set<string>()
+    const wakingSessions = new Set<string>()
     const scheduleCommandReload = () => {
       if (cleanedUp || isAcpChild || config.commands === false) return
       if (commandReloadTimer) clearTimeout(commandReloadTimer)
@@ -56,6 +68,27 @@ export default {
         if (cleanedUp) return
         void ctx.command.reload().catch(() => {})
       }, 50)
+    }
+
+    const triggerUnsolicitedWake = (agentName: string, sessionLabel: string) => {
+      if (cleanedUp || isAcpChild || config.unsolicitedWake === false) return
+      if (!knownProviderSessions.has(sessionLabel)) return
+      if (wakingSessions.has(sessionLabel)) return
+      wakingSessions.add(sessionLabel)
+      void ctx.session
+        .synthetic({
+          sessionID: sessionLabel as never,
+          text: ACP_UNSOLICITED_WAKE_TEXT,
+          description: `Background update from ACP agent (${agentName})`,
+          metadata: { acpUnsolicited: true, agent: agentName },
+          resume: true,
+        })
+        .catch((error) => {
+          log(`could not wake session ${sessionLabel} for unsolicited update: ${errorMessage(error)}`)
+        })
+        .finally(() => {
+          wakingSessions.delete(sessionLabel)
+        })
     }
 
     const registry = new AgentRegistry(
@@ -70,6 +103,7 @@ export default {
         ...(mirroredSkills.dir ? { skillsDir: mirroredSkills.dir } : {}),
         advertiseElicitation: !isAcpChild && config.elicitation !== false,
         onAvailableCommands: () => scheduleCommandReload(),
+        ...(config.unsolicitedWake !== false ? { onUnsolicitedUpdate: triggerUnsolicitedWake } : {}),
       },
     )
 
@@ -114,6 +148,8 @@ export default {
           ? {
               onElicitation: ({ sessionID, request, signal }) =>
                 handleOpenCodeElicitation(ctx, request, { sessionID, signal }),
+              onPermissionQuestion: ({ sessionID, request, signal }) =>
+                handleOpenCodePermissionQuestion(ctx, request, { sessionID, signal }),
             }
           : {}),
       })
@@ -182,12 +218,29 @@ export default {
       })
       providerCleanups.push(() => providerRegistration.dispose())
 
+      const promptHook = await ctx.session.hook(
+        "prompt",
+        (event) => {
+          if (event.delivery === "steer") {
+            pendingSteers.add(String(event.sessionID))
+          }
+        },
+      )
+      providerCleanups.push(() => promptHook.dispose())
+
       const requestHook = await ctx.session.hook(
         "model.request",
         (event) => {
           if (String(event.model.providerID) === PROVIDER_ID) {
-            event.headers["x-acp-session"] = String(event.sessionID)
+            const sid = String(event.sessionID)
+            event.headers["x-acp-session"] = sid
             event.headers["x-acp-kind"] = event.kind
+            if (event.kind === "primary") {
+              knownProviderSessions.add(sid)
+              if (pendingSteers.delete(sid)) {
+                event.headers["x-acp-steer"] = "1"
+              }
+            }
             if (event.model.variant) {
               event.headers["x-acp-thought-level"] = String(event.model.variant)
             }
@@ -196,6 +249,35 @@ export default {
         { providerID },
       )
       providerCleanups.push(() => requestHook.dispose())
+
+      const compactionHook = await ctx.session.hook(
+        "compaction",
+        async (event) => {
+          if (String(event.model.providerID) !== PROVIDER_ID || event.result) return
+          const rawId = String(event.model.id)
+          const agentName = rawId.includes("::") ? rawId.slice(0, rawId.indexOf("::")) : rawId
+          if (!registry.names.includes(agentName)) return
+          const runtime = registry.resolve(agentName)
+          const hasCompact = runtime.availableCommands.some((cmd) => cmd.name === "compact")
+          const sessionLabel = String(event.sessionID)
+          if (!hasCompact || !runtime.hasSession(sessionLabel)) return
+          try {
+            const outcome = await runtime.prompt({
+              prompt: "/compact",
+              session: sessionLabel,
+              cwd: ctx.location.directory,
+              permission: async () => (runtime.permission === "deny" ? "deny" : "allow"),
+            })
+            event.result = {
+              summary: outcome.text.trim() || `Compacted ACP session (${agentName}).`,
+            }
+          } catch (error) {
+            log(`native ACP /compact failed for ${agentName}: ${errorMessage(error)}`)
+          }
+        },
+        { providerID },
+      )
+      providerCleanups.push(() => compactionHook.dispose())
       log(`provider ${PROVIDER_ID} (${AISDK_PACKAGE}) with ${models.length} model(s)`)
     }
 
@@ -282,6 +364,14 @@ export default {
               type: "string",
               description: "ACP thinking / effort level to use for this session (e.g. low, medium, high, xhigh). Use acp_models to list valid values.",
             },
+            mode: {
+              type: "string",
+              description: "ACP session mode value to use for this session. Use acp_models to list advertised modes.",
+            },
+            steer: {
+              type: "boolean",
+              description: "When true and a turn is already running on this session, try sending a mid-turn steer prompt instead of queueing.",
+            },
             timeout: { type: "number", description: "Timeout in milliseconds for this prompt turn." },
             newSession: {
               type: "boolean",
@@ -301,6 +391,8 @@ export default {
             files?: string[]
             model?: string
             thoughtLevel?: string
+            mode?: string
+            steer?: boolean
             timeout?: number
             newSession?: boolean
           }
@@ -326,10 +418,12 @@ export default {
                 files: input.files,
                 model: input.model,
                 thoughtLevel: input.thoughtLevel,
+                mode: input.mode,
+                steer: input.steer,
                 timeout: input.timeout,
                 newSession: input.newSession,
                 signal: tool.signal,
-                permission: makePermissionHandler(ctx, runtime, tool),
+                permission: makePermissionHandler(ctx, runtime, tool, config.elicitation !== false),
                 ...(config.elicitation !== false
                   ? {
                       elicitation: (request: ElicitationRequest) =>
@@ -383,8 +477,10 @@ export default {
               `permission: ${agent.permission}`,
               `model: ${agent.model ?? "agent default"}`,
               agent.thoughtLevel ? `thinking: ${agent.thoughtLevel}` : undefined,
+              agent.mode ? `mode: ${agent.mode}` : undefined,
               `models: ${agent.modelCount}`,
               agent.thoughtLevelCount > 0 ? `thinking levels: ${agent.thoughtLevelCount}` : undefined,
+              agent.modeCount > 0 ? `modes: ${agent.modeCount}` : undefined,
               `sessions: ${agent.sessions}`,
               agent.agentInfo ? `remote: ${agent.agentInfo.title ?? agent.agentInfo.name ?? "unknown"} ${agent.agentInfo.version ?? ""}`.trim() : undefined,
               agent.lastError ? `last error: ${agent.lastError}` : undefined,
@@ -422,7 +518,12 @@ export default {
               return `- ${model.value} — ${model.name}${detail}${thinking}${current}`
             })
             const defaultThinking = runtime.defaultThoughtLevel ? `\n\nDefault thinking level: ${runtime.defaultThoughtLevel}` : ""
-            return { content: `Models for ${runtime.name}:\n\n${rows.join("\n")}${defaultThinking}` }
+            const modes = runtime.modes
+            const modesSection =
+              modes.length > 0
+                ? `\n\nModes: ${modes.map((m) => (m.value === runtime.defaultMode ? `${m.value} (current)` : m.value)).join(", ")}`
+                : ""
+            return { content: `Models for ${runtime.name}:\n\n${rows.join("\n")}${defaultThinking}${modesSection}` }
           } catch (error) {
             return { content: `ACP models failed: ${errorMessage(error)}` }
           }
@@ -440,6 +541,10 @@ export default {
               type: "string",
               description: "ACP thinking / effort level value from acp_models (e.g. low, medium, high, xhigh).",
             },
+            mode: {
+              type: "string",
+              description: "ACP session mode value from acp_models.",
+            },
             agent: { type: "string", description: "Configured ACP agent name. Defaults to the default agent." },
             session: { type: "string", description: "Conversation label. Defaults to \"default\"." },
             cwd: {
@@ -451,9 +556,9 @@ export default {
         },
         options: { namespace: "acp", codemode: true },
         execute: async (raw) => {
-          const input = raw as { model?: string; thoughtLevel?: string; agent?: string; session?: string; cwd?: string }
-          if (!input?.model?.trim() && !input?.thoughtLevel?.trim()) {
-            return { content: "acp_model requires `model`, `thoughtLevel`, or both." }
+          const input = raw as { model?: string; thoughtLevel?: string; mode?: string; agent?: string; session?: string; cwd?: string }
+          if (!input?.model?.trim() && !input?.thoughtLevel?.trim() && !input?.mode?.trim()) {
+            return { content: "acp_model requires `model`, `thoughtLevel`, `mode`, or a combination." }
           }
           try {
             const runtime = registry.resolve(input.agent)
@@ -467,6 +572,10 @@ export default {
             } else if (input.thoughtLevel?.trim()) {
               const selectedLevel = await runtime.setThoughtLevel(session, input.thoughtLevel.trim(), cwd)
               parts.push(`thinking ${selectedLevel}`)
+            }
+            if (input.mode?.trim()) {
+              const selectedMode = await runtime.setMode(session, input.mode.trim(), cwd)
+              parts.push(`mode ${selectedMode}`)
             }
             return { content: `Selected ACP ${parts.join(", ")} for ${runtime.name}.` }
           } catch (error) {
@@ -490,7 +599,7 @@ export default {
           if (sessions.length === 0) return { content: "No live ACP sessions." }
           const rows = sessions.map(
             (session) =>
-              `- ${session.agent}/${session.label} -> ${session.sessionId} (${session.turns} turns, cwd: ${session.cwd}, model: ${session.model ?? "agent default"}${session.thoughtLevel ? `, thinking: ${session.thoughtLevel}` : ""})`,
+              `- ${session.agent}/${session.label} -> ${session.sessionId} (${session.turns} turns, cwd: ${session.cwd}, model: ${session.model ?? "agent default"}${session.thoughtLevel ? `, thinking: ${session.thoughtLevel}` : ""}${session.mode ? `, mode: ${session.mode}` : ""})`,
           )
           return { content: `ACP sessions:\n\n${rows.join("\n")}` }
         },
@@ -540,14 +649,26 @@ function makePermissionHandler(
   ctx: Parameters<PluginAPI.Plugin["setup"]>[0],
   runtime: AgentRuntime,
   tool: ToolContextLike,
+  routeUserQuestions = true,
 ): (request: PermissionRequest) => Promise<PermissionOutcome> {
   return async (request) => {
+    if (routeUserQuestions && isUserInputPermissionRequest(request)) {
+      return handleOpenCodePermissionQuestion(ctx, request, {
+        sessionID: tool.sessionID,
+        agent: tool.agent,
+        messageID: tool.messageID,
+        signal: tool.signal,
+        progress: tool.progress,
+      })
+    }
+
     const configured = runtime.permission
     if (configured === "deny") return "deny"
     if (configured === "allow") return "allow"
 
     const title = request.toolCall.title ?? request.toolCall.toolCallId ?? "ACP tool call"
     const locations = (request.toolCall.locations ?? []).map((location) => location.path)
+    const warnings = extractPermissionSecurityWarnings(request)
     try {
       await ctx.permission.assert({
         sessionID: tool.sessionID as never,
@@ -559,6 +680,7 @@ function makePermissionHandler(
           title,
           kind: request.toolCall.kind,
           options: request.options.map((option) => option.name),
+          ...(warnings.length > 0 ? { warnings } : {}),
         },
         save: locations.length > 0 ? locations : [runtime.name],
         source: { type: "tool", messageID: tool.messageID, id: tool.id },
@@ -743,6 +865,63 @@ async function handleOpenCodeElicitation(
       return { action: "cancel" }
     }
     return { action: "decline" }
+  }
+}
+
+async function handleOpenCodePermissionQuestion(
+  ctx: Parameters<PluginAPI.Plugin["setup"]>[0],
+  request: PermissionRequest,
+  context: {
+    sessionID?: string
+    agent?: string
+    messageID?: string
+    signal?: AbortSignal
+    progress?: (update: Record<string, unknown>) => Promise<void>
+  },
+): Promise<PermissionOutcome> {
+  const translated = translatePermissionQuestion(request)
+  if (!translated || !context.sessionID) {
+    return "cancelled"
+  }
+
+  try {
+    const tools = await ctx.tool.list()
+    const questionTool = tools.find((candidate) => candidate.id === "question" || candidate.name === "question")
+    if (!questionTool) return "cancelled"
+
+    let agentID = context.agent
+    if (!agentID) {
+      const session = await ctx.session.get({ sessionID: context.sessionID }).catch(() => undefined)
+      const sessionAgent = (session as { agent?: string } | undefined)?.agent
+      agentID = typeof sessionAgent === "string" && sessionAgent ? sessionAgent : "build"
+    }
+
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    if (context.signal?.aborted) return "cancelled"
+    context.signal?.addEventListener("abort", onAbort, { once: true })
+
+    try {
+      const result = await questionTool.execute(
+        { questions: [translated.prompt] },
+        {
+          sessionID: context.sessionID as never,
+          agent: agentID as never,
+          messageID: (context.messageID ?? `acp-perm-q-${Date.now()}`) as never,
+          id: `acp-perm-q-${Date.now().toString(36)}` as never,
+          signal: controller.signal,
+          progress: context.progress ?? (async () => {}),
+          tool: { call: () => { throw new Error("nested tool call not supported") } } as never,
+        },
+      )
+      const answers = extractQuestionAnswers(result, 1)
+      if (!answers) return "cancelled"
+      return answerToPermissionOutcome(translated, answers)
+    } finally {
+      context.signal?.removeEventListener("abort", onAbort)
+    }
+  } catch {
+    return "cancelled"
   }
 }
 

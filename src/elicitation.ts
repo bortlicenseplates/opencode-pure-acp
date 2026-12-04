@@ -4,6 +4,8 @@ import type {
   ElicitationRequest,
   ElicitationResponse,
   ElicitationSchema,
+  PermissionOutcome,
+  PermissionRequest,
 } from "./acp/protocol"
 
 export interface OpenCodeQuestionOption {
@@ -24,11 +26,36 @@ export interface FieldMapping {
   required: boolean
   /** Maps displayed option label -> underlying ACP enum/const value. */
   labelToValue: Map<string, string>
+  /** Companion free-text field (e.g. `q1_other`) folded into this choice question. */
+  otherKey?: string
+  /** Known enum/const option values used to distinguish custom typed answers from selections. */
+  knownValues?: Set<string>
 }
 
 export interface TranslatedElicitation {
   questions: OpenCodeQuestionPrompt[]
   fields: FieldMapping[]
+}
+
+const NUMERIC_QUESTION_ID = /^q(\d+)$/
+
+function isCompanionOtherField(prop: ElicitationPropertySchema | undefined): boolean {
+  if (!prop || prop.type !== "string") return false
+  if ("enum" in prop && Array.isArray(prop.enum) && prop.enum.length > 0) return false
+  if ("oneOf" in prop && Array.isArray(prop.oneOf) && prop.oneOf.length > 0) return false
+  const title = "title" in prop && typeof prop.title === "string" ? prop.title.trim().toLowerCase() : ""
+  return title === "other" || title === "custom" || title.startsWith("other ")
+}
+
+function hasChoiceOptions(prop: ElicitationPropertySchema): boolean {
+  if (prop.type === "string") {
+    return (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) || (Array.isArray(prop.enum) && prop.enum.length > 0)
+  }
+  if (prop.type === "array" && "items" in prop && prop.items && typeof prop.items === "object") {
+    const items = prop.items as Record<string, unknown>
+    return (Array.isArray(items.anyOf) && items.anyOf.length > 0) || (Array.isArray(items.enum) && items.enum.length > 0)
+  }
+  return false
 }
 
 /**
@@ -45,33 +72,76 @@ export function translateElicitationForm(request: ElicitationRequest): Translate
   if (!rawSchema || typeof rawSchema !== "object") return undefined
   const schema = rawSchema as ElicitationSchema
   const properties = (schema.properties ?? {}) as Record<string, ElicitationPropertySchema>
-  const entries = Object.entries(properties)
-  if (entries.length === 0) return undefined
+  const allEntries = Object.entries(properties)
+  if (allEntries.length === 0) return undefined
+
+  // Fold companion `*_other` text fields (e.g. agy's `q1` + `q1_other`) into their primary question.
+  const foldedOtherKeys = new Set<string>()
+  const otherKeyByField = new Map<string, string>()
+  for (const [key, prop] of allEntries) {
+    if (!hasChoiceOptions(prop)) continue
+    const candidateOther = `${key}_other`
+    if (isCompanionOtherField(properties[candidateOther])) {
+      foldedOtherKeys.add(candidateOther)
+      otherKeyByField.set(key, candidateOther)
+    }
+  }
+
+  let visibleEntries = allEntries.filter(([key]) => !foldedOtherKeys.has(key))
+  if (visibleEntries.length === 0) visibleEntries = allEntries
+
+  // Sort numeric question keys (`q1, q2, ..., q10`) numerically instead of lexically (`q1, q10, q2`).
+  const allNumericQuestionIds = visibleEntries.every(([key]) => NUMERIC_QUESTION_ID.test(key))
+  if (allNumericQuestionIds) {
+    visibleEntries = [...visibleEntries].sort(
+      ([left], [right]) => Number(left.slice(1)) - Number(right.slice(1)),
+    )
+  }
 
   const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : [])
   const questions: OpenCodeQuestionPrompt[] = []
   const fields: FieldMapping[] = []
   const baseMessage = request.message?.trim() || schema.title?.trim() || "Agent requested input"
 
-  for (const [key, prop] of entries) {
+  for (let index = 0; index < visibleEntries.length; index++) {
+    const [key, prop] = visibleEntries[index]!
     const required = requiredSet.has(key)
     const labelToValue = new Map<string, string>()
-    const title = propTitle(prop, key)
+    const rawTitle = "title" in prop && typeof prop.title === "string" ? prop.title.trim() : ""
+    const title = rawTitle || key
     const description = propDescription(prop)
-    const header = truncateHeader(title)
-    const questionPrefix = entries.length === 1 ? baseMessage : `${baseMessage} — ${title}`
-    const questionText = description && !questionPrefix.includes(description)
-      ? `${questionPrefix}\n${description}`
-      : questionPrefix
+
+    let header: string
+    let questionText: string
+    if (allNumericQuestionIds && rawTitle && !description) {
+      header = `Question ${index + 1}`
+      questionText = rawTitle
+    } else {
+      header = truncateHeader(title)
+      const questionPrefix = visibleEntries.length === 1 ? baseMessage : `${baseMessage} — ${title}`
+      questionText =
+        description && !questionPrefix.includes(description)
+          ? `${questionPrefix}\n${description}`
+          : questionPrefix
+    }
 
     const { options, multiple } = buildOptionsForProperty(prop, labelToValue)
+    const otherKey = otherKeyByField.get(key)
+    const knownValues = otherKey ? new Set(labelToValue.values()) : undefined
+
     questions.push({
       question: questionText,
       header,
       options,
       ...(multiple ? { multiple: true } : {}),
     })
-    fields.push({ key, schema: prop, required, labelToValue })
+    fields.push({
+      key,
+      schema: prop,
+      required,
+      labelToValue,
+      ...(otherKey ? { otherKey, knownValues } : {}),
+    })
   }
 
   return { questions, fields }
@@ -96,6 +166,23 @@ export function answersToElicitationResponse(
       continue
     }
 
+    if (field.otherKey && field.knownValues) {
+      const mapped = selected.map((item) => field.labelToValue.get(item) ?? item)
+      const known = mapped.filter((item) => field.knownValues!.has(item))
+      const extra = mapped.filter((item) => !field.knownValues!.has(item))
+      if (field.schema.type === "array") {
+        if (known.length > 0) content[field.key] = known
+        if (extra.length > 0) content[field.otherKey] = extra.join("\n")
+        if (known.length === 0 && extra.length === 0 && field.required) return { action: "decline" }
+        continue
+      }
+      if (extra.length > 0) {
+        if (known.length > 0) content[field.key] = known[0]!
+        content[field.otherKey] = extra.join("\n")
+        continue
+      }
+    }
+
     const parsed = coerceAnswer(field, selected)
     if (parsed === undefined) {
       if (field.required) return { action: "decline" }
@@ -105,6 +192,87 @@ export function answersToElicitationResponse(
   }
 
   return { action: "accept", content }
+}
+
+const STANDARD_APPROVAL_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"])
+
+/**
+ * Some ACP agents (e.g. Antigravity `interaction_*` requests) send native user
+ * choice prompts over `session/request_permission` instead of `elicitation/create`.
+ * Detect those so they prompt the user even when `permission: "allow"` is configured.
+ */
+export function isUserInputPermissionRequest(request: PermissionRequest): boolean {
+  if (!Array.isArray(request.options) || request.options.length === 0) return false
+  const toolCallId = request.toolCall?.toolCallId ?? ""
+  if (toolCallId.startsWith("interaction_")) return true
+  return request.options.every((option) => !STANDARD_APPROVAL_KINDS.has(option.kind))
+}
+
+export interface TranslatedPermissionQuestion {
+  prompt: OpenCodeQuestionPrompt
+  optionByLabel: Map<string, string>
+  optionIds: Set<string>
+}
+
+export function translatePermissionQuestion(
+  request: PermissionRequest,
+): TranslatedPermissionQuestion | undefined {
+  if (!isUserInputPermissionRequest(request)) return undefined
+  const optionIds = new Set<string>()
+  const optionByLabel = new Map<string, string>()
+  const options: OpenCodeQuestionOption[] = []
+
+  for (const option of request.options) {
+    const id = typeof option.optionId === "string" ? option.optionId.trim() : ""
+    if (!id || optionIds.has(id)) return undefined
+    optionIds.add(id)
+    const label = (option.name?.trim() || id).slice(0, 120)
+    optionByLabel.set(label, id)
+    options.push({ label, description: option.name?.trim() || id })
+  }
+  if (options.length === 0) return undefined
+
+  const title = request.toolCall?.title?.trim() || "Choose an option."
+  return {
+    prompt: {
+      header: "Question",
+      question: title,
+      options,
+    },
+    optionByLabel,
+    optionIds,
+  }
+}
+
+export function answerToPermissionOutcome(
+  translated: TranslatedPermissionQuestion,
+  answers: ReadonlyArray<ReadonlyArray<string>>,
+): PermissionOutcome {
+  const chosen = (answers[0] ?? []).map((item) => item.trim()).filter(Boolean)[0]
+  if (!chosen) return "cancelled"
+  if (translated.optionIds.has(chosen)) return { optionId: chosen }
+  const byLabel = translated.optionByLabel.get(chosen)
+  if (byLabel) return { optionId: byLabel }
+  return "cancelled"
+}
+
+/** Extracts security warning text attached to permission options via `_meta` (e.g. `agy.security.warning`). */
+export function extractPermissionSecurityWarnings(request: PermissionRequest): string[] {
+  const warnings: string[] = []
+  for (const option of request.options ?? []) {
+    const meta = (option as { _meta?: unknown })._meta
+    if (!meta || typeof meta !== "object") continue
+    const record = meta as Record<string, unknown>
+    const raw = record["agy.security.warning"] ?? record.securityWarning
+    if (!raw || typeof raw !== "object") continue
+    const warning = raw as { title?: unknown; message?: unknown }
+    const text =
+      (typeof warning.message === "string" && warning.message.trim()) ||
+      (typeof warning.title === "string" && warning.title.trim()) ||
+      ""
+    if (text) warnings.push(text.length > 512 ? `${text.slice(0, 509)}...` : text)
+  }
+  return warnings
 }
 
 /**
@@ -295,13 +463,6 @@ function coerceAnswer(field: FieldMapping, selected: string[]): ElicitationConte
   }
 
   return first
-}
-
-function propTitle(prop: ElicitationPropertySchema, fallback: string): string {
-  if ("title" in prop && typeof prop.title === "string" && prop.title.trim()) {
-    return prop.title.trim()
-  }
-  return fallback
 }
 
 function propDescription(prop: ElicitationPropertySchema): string | undefined {

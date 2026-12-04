@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { promises as fs } from "node:fs"
-import { dirname, isAbsolute } from "node:path"
+import { dirname, isAbsolute, relative, resolve } from "node:path"
 import {
   PROTOCOL_VERSION,
   RequestError,
@@ -36,13 +36,25 @@ export interface AcpConnectionOptions {
   cwd?: string
   env?: Record<string, string>
   clientInfo: { name: string; title?: string; version: string }
+  /** Allow agent `fs/read_text_file` & `fs/write_text_file` outside session roots (default true). */
+  allowPathsOutsideCwd?: boolean
+  /** Initial allowed root directories when `allowPathsOutsideCwd` is false. */
+  allowedRoots?: string[]
   onPermission?: (request: PermissionRequest) => Promise<PermissionOutcome> | PermissionOutcome
   onElicitation?: (request: ElicitationRequest) => Promise<ElicitationResponse> | ElicitationResponse
   onAvailableCommands?: (sessionId: string, commands: AvailableCommand[]) => void
+  /** Connection-wide listener receiving all `session/update` notifications, including unsolicited ones. */
+  onSessionUpdate?: (sessionId: string, update: SessionUpdate) => void
   onLog?: (level: "info" | "warn" | "error", message: string) => void
 }
 
 type UpdateListener = (update: SessionUpdate) => void
+
+export interface IdleController {
+  touch: () => void
+  pause: () => void
+  resume: () => void
+}
 
 export interface RequestOptions {
   /** Wall-clock timeout in milliseconds (0 disables). */
@@ -53,8 +65,8 @@ export interface RequestOptions {
   maxTimeout?: number
   /** Invoked before rejecting when a timeout fires. */
   onTimeout?: () => void
-  /** Receives a function that resets `idleTimeout` whenever progress is observed. */
-  onActivityHook?: (touch: () => void) => void
+  /** Receives controls to touch, pause, or resume `idleTimeout`. */
+  onActivityHook?: (controls: IdleController) => void
 }
 
 export interface NewSessionOptions {
@@ -75,6 +87,9 @@ export class AcpConnection {
   #proc: ChildProcessWithoutNullStreams
   #sdk: ClientConnection
   #listeners = new Map<string, Set<UpdateListener>>()
+  #idleControllers = new Map<string, Set<IdleController>>()
+  #userWaitCounts = new Map<string, number>()
+  #allowedRoots = new Set<string>()
   #cancelled = new Set<string>()
   #terminals = new TerminalManager()
   #options: AcpConnectionOptions
@@ -87,6 +102,10 @@ export class AcpConnection {
 
   constructor(options: AcpConnectionOptions) {
     this.#options = options
+    if (options.cwd) this.#allowedRoots.add(resolve(options.cwd))
+    for (const root of options.allowedRoots ?? []) {
+      if (root.trim()) this.#allowedRoots.add(resolve(root.trim()))
+    }
     this.command = [options.command, ...(options.args ?? [])].join(" ")
     this.#proc = spawn(options.command, options.args ?? [], {
       cwd: options.cwd,
@@ -149,6 +168,11 @@ export class AcpConnection {
           } catch (error) {
             this.#log("error", `available_commands_update listener failed: ${errorMessage(error)}`)
           }
+        }
+        try {
+          this.#options.onSessionUpdate?.(params.sessionId, params.update)
+        } catch (error) {
+          this.#log("error", `global session update listener failed: ${errorMessage(error)}`)
         }
         const set = this.#listeners.get(params.sessionId)
         if (!set) return
@@ -216,7 +240,17 @@ export class AcpConnection {
     )
   }
 
+  addAllowedRoot(dir: string): void {
+    if (dir.trim()) this.#allowedRoots.add(resolve(dir.trim()))
+  }
+
+  peekTerminalOutput(terminalId: string): { output: string; truncated: boolean; exitStatus?: { exitCode?: number | null; signal?: string | null } } | undefined {
+    return this.#terminals.peek(terminalId)
+  }
+
   async newSession(options: NewSessionOptions): Promise<{ sessionId: string; [key: string]: unknown }> {
+    this.addAllowedRoot(options.cwd)
+    for (const dir of options.additionalDirectories ?? []) this.addAllowedRoot(dir)
     const result = await this.#send(
       () =>
         this.#sdk.agent.request(methods.agent.session.new, {
@@ -230,6 +264,14 @@ export class AcpConnection {
     )
     if (!result?.sessionId) throw new Error("ACP agent returned no sessionId for session/new")
     return result
+  }
+
+  async setSessionMode(sessionId: string, modeId: string): Promise<void> {
+    await this.#send(
+      () => this.#sdk.agent.request(methods.agent.session.setMode, { sessionId, modeId }),
+      { timeout: 120_000 },
+      "session/set_mode",
+    )
   }
 
   async setSessionConfigOption(
@@ -262,6 +304,8 @@ export class AcpConnection {
     sessionId: string,
     options: NewSessionOptions,
   ): Promise<{ configOptions?: SessionConfigOption[] | null; [key: string]: unknown }> {
+    this.addAllowedRoot(options.cwd)
+    for (const dir of options.additionalDirectories ?? []) this.addAllowedRoot(dir)
     const result = await this.#send(
       () =>
         this.#sdk.agent.request(methods.agent.session.resume, {
@@ -281,6 +325,8 @@ export class AcpConnection {
     sessionId: string,
     options: NewSessionOptions,
   ): Promise<{ configOptions?: SessionConfigOption[] | null; [key: string]: unknown }> {
+    this.addAllowedRoot(options.cwd)
+    for (const dir of options.additionalDirectories ?? []) this.addAllowedRoot(dir)
     const result = await this.#send(
       () =>
         this.#sdk.agent.request(methods.agent.session.load, {
@@ -312,12 +358,12 @@ export class AcpConnection {
     let lastMessageId: string | undefined
     let lastThoughtMessageId: string | undefined
     let usage: PromptResult["usage"]
-    let touchActivity: (() => void) | undefined
+    let idleControl: IdleController | undefined
     let timedOut = false
     const toolCalls = new Map<string, { id: string; title: string; status: string; kind?: string }>()
 
     const collect = this.onSessionUpdate(sessionId, (update) => {
-      touchActivity?.()
+      idleControl?.touch()
       switch (update.sessionUpdate) {
         case "agent_message_chunk": {
           const chunk = contentToText(update.content)
@@ -395,8 +441,9 @@ export class AcpConnection {
         {
           idleTimeout,
           maxTimeout,
-          onActivityHook: (touch) => {
-            touchActivity = touch
+          onActivityHook: (controls) => {
+            idleControl = controls
+            this.#registerIdleController(sessionId, controls)
           },
           onTimeout: () => {
             timedOut = true
@@ -430,7 +477,10 @@ export class AcpConnection {
       }
       throw error
     } finally {
-      touchActivity = undefined
+      if (idleControl) {
+        this.#unregisterIdleController(sessionId, idleControl)
+        idleControl = undefined
+      }
       input.signal?.removeEventListener("abort", onAbort)
       this.#cancelled.delete(sessionId)
       stopListening()
@@ -510,15 +560,32 @@ export class AcpConnection {
 
       if (options.idleTimeout && options.idleTimeout > 0) {
         const idleMs = options.idleTimeout
+        let paused = false
         const armIdle = () => {
           if (timer) clearTimeout(timer)
+          timer = undefined
+          if (paused || settled) return
           timer = setTimeout(() => {
             fireTimeout(`${method} timed out after ${idleMs}ms of inactivity`)
           }, idleMs)
         }
         armIdle()
-        options.onActivityHook?.(() => {
-          if (!settled) armIdle()
+        options.onActivityHook?.({
+          touch: () => {
+            if (!settled && !paused) armIdle()
+          },
+          pause: () => {
+            paused = true
+            if (timer) {
+              clearTimeout(timer)
+              timer = undefined
+            }
+          },
+          resume: () => {
+            if (!paused) return
+            paused = false
+            if (!settled) armIdle()
+          },
         })
       } else if (options.timeout && options.timeout > 0) {
         const timeoutMs = options.timeout
@@ -554,8 +621,56 @@ export class AcpConnection {
     return error instanceof Error ? error : new Error(String(error))
   }
 
+  #registerIdleController(sessionId: string, controller: IdleController): void {
+    let set = this.#idleControllers.get(sessionId)
+    if (!set) {
+      set = new Set()
+      this.#idleControllers.set(sessionId, set)
+    }
+    set.add(controller)
+    if ((this.#userWaitCounts.get(sessionId) ?? 0) > 0) {
+      controller.pause()
+    }
+  }
+
+  #unregisterIdleController(sessionId: string, controller: IdleController): void {
+    const set = this.#idleControllers.get(sessionId)
+    if (!set) return
+    set.delete(controller)
+    if (set.size === 0) this.#idleControllers.delete(sessionId)
+  }
+
+  #beginUserWait(sessionId: string | undefined): void {
+    if (!sessionId) return
+    const next = (this.#userWaitCounts.get(sessionId) ?? 0) + 1
+    this.#userWaitCounts.set(sessionId, next)
+    if (next === 1) {
+      for (const controller of this.#idleControllers.get(sessionId) ?? []) {
+        controller.pause()
+      }
+    }
+  }
+
+  #endUserWait(sessionId: string | undefined): void {
+    if (!sessionId) return
+    const prev = this.#userWaitCounts.get(sessionId) ?? 0
+    if (prev <= 1) {
+      this.#userWaitCounts.delete(sessionId)
+      for (const controller of this.#idleControllers.get(sessionId) ?? []) {
+        controller.resume()
+      }
+    } else {
+      this.#userWaitCounts.set(sessionId, prev - 1)
+    }
+  }
+
   async #readTextFile(params: { path: string; line?: number | null; limit?: number | null }): Promise<{ content: string }> {
     assertAbsolutePath(params.path)
+    this.#assertAllowedPath(params.path)
+    const stat = await fs.stat(params.path)
+    if (stat.size > 5 * 1024 * 1024) {
+      throw new Error(`Refusing to read file larger than 5 MiB: ${params.path}`)
+    }
     let text = await fs.readFile(params.path, "utf8")
     if (typeof params.line === "number" || typeof params.limit === "number") {
       const lines = text.split("\n")
@@ -568,8 +683,20 @@ export class AcpConnection {
 
   async #writeTextFile(params: { path: string; content: string }): Promise<void> {
     assertAbsolutePath(params.path)
+    this.#assertAllowedPath(params.path)
     await fs.mkdir(dirname(params.path), { recursive: true })
     await fs.writeFile(params.path, params.content ?? "", "utf8")
+  }
+
+  #assertAllowedPath(path: string): void {
+    if (this.#options.allowPathsOutsideCwd !== false) return
+    if (this.#allowedRoots.size === 0) return
+    const resolvedPath = resolve(path)
+    for (const root of this.#allowedRoots) {
+      const rel = relative(root, resolvedPath)
+      if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) return
+    }
+    throw new Error(`ACP filesystem access denied outside allowed workspace roots: ${path}`)
   }
 
   async #permissionOutcome(params: PermissionRequest): Promise<RequestPermissionOutcome> {
@@ -579,13 +706,21 @@ export class AcpConnection {
     if (!handler) return { outcome: "cancelled" }
 
     let decision: PermissionOutcome
+    this.#beginUserWait(sessionId)
     try {
       decision = await handler(params)
     } catch (error) {
       this.#log("warn", `permission handler failed: ${errorMessage(error)}`)
       decision = "deny"
+    } finally {
+      this.#endUserWait(sessionId)
     }
     if (this.#cancelled.has(sessionId) || decision === "cancelled") return { outcome: "cancelled" }
+
+    if (typeof decision === "object" && decision !== null && typeof decision.optionId === "string") {
+      const exact = params.options.find((candidate) => candidate.optionId === decision.optionId)
+      return exact ? { outcome: "selected", optionId: exact.optionId } : { outcome: "cancelled" }
+    }
 
     const kinds = decision === "allow" ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"]
     const option = kinds.map((kind) => params.options.find((candidate) => candidate.kind === kind)).find(Boolean)
@@ -599,6 +734,7 @@ export class AcpConnection {
     const handler = this.#options.onElicitation
     if (!handler) return { action: "decline" }
 
+    this.#beginUserWait(sessionId)
     try {
       const response = await handler(params)
       if (sessionId && this.#cancelled.has(sessionId)) return { action: "cancel" }
@@ -606,6 +742,8 @@ export class AcpConnection {
     } catch (error) {
       this.#log("warn", `elicitation handler failed: ${errorMessage(error)}`)
       return { action: "decline" }
+    } finally {
+      this.#endUserWait(sessionId)
     }
   }
 
@@ -616,6 +754,8 @@ export class AcpConnection {
     this.#terminals.dispose()
     this.#cancelled.clear()
     this.#listeners.clear()
+    this.#idleControllers.clear()
+    this.#userWaitCounts.clear()
     this.#exitResolve(error)
     try {
       this.#sdk?.close(error)

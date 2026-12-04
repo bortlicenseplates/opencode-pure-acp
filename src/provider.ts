@@ -13,16 +13,20 @@ import type {
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import type { AgentRegistry, PromptEvent, PromptImage } from "./agents"
+import type { AgentRegistry, AgentRuntime, PromptAudio, PromptDocument, PromptEvent, PromptImage } from "./agents"
 import {
   AcpAbortError,
   AcpRpcError,
   AcpTimeoutError,
   type ElicitationRequest,
   type ElicitationResponse,
+  type PermissionOutcome,
   type PermissionRequest,
   type PlanEntry,
 } from "./acp/protocol"
+import { isUserInputPermissionRequest } from "./elicitation"
+
+export const ACP_UNSOLICITED_WAKE_TEXT = "[ACP background update]"
 
 export interface ProviderElicitationInput {
   sessionID?: string
@@ -31,11 +35,20 @@ export interface ProviderElicitationInput {
   signal?: AbortSignal
 }
 
+export interface ProviderPermissionQuestionInput {
+  sessionID?: string
+  agent: string
+  request: PermissionRequest
+  signal?: AbortSignal
+}
+
 export interface AcpProviderSdkOptions {
   /** Working directory used for ACP sessions that do not configure their own cwd. */
   cwd: string
   /** Optional handler routing ACP `elicitation/create` requests to OpenCode's native question UI. */
   onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
+  /** Optional handler routing permission-based user questions (e.g. `interaction_*`) to OpenCode's question UI. */
+  onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>
 }
 
 export interface AcpProviderSdk {
@@ -127,7 +140,14 @@ function resolveLiveRegistry(preferred: AgentRegistry, cwd: string): AgentRegist
 export function createAcpProviderSdk(registry: AgentRegistry, options: AcpProviderSdkOptions): AcpProviderSdk {
   const conversations = new Map<string, ConversationState>()
   const makeModel = (modelId: string): LanguageModelV3 =>
-    new AcpLanguageModel(modelId, registry, options.cwd, conversations, options.onElicitation)
+    new AcpLanguageModel(
+      modelId,
+      registry,
+      options.cwd,
+      conversations,
+      options.onElicitation,
+      options.onPermissionQuestion,
+    )
   return {
     languageModel: makeModel,
     chat: makeModel,
@@ -144,6 +164,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
   readonly #cwd: string
   readonly #conversations: Map<string, ConversationState>
   readonly #onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
+  readonly #onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>
 
   constructor(
     modelId: string,
@@ -151,12 +172,14 @@ export class AcpLanguageModel implements LanguageModelV3 {
     cwd: string,
     conversations: Map<string, ConversationState>,
     onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>,
+    onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>,
   ) {
     this.modelId = modelId
     this.#registry = registry
     this.#cwd = cwd
     this.#conversations = conversations
     this.#onElicitation = onElicitation
+    this.#onPermissionQuestion = onPermissionQuestion
   }
 
   async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
@@ -185,8 +208,16 @@ export class AcpLanguageModel implements LanguageModelV3 {
         prompt: resolved.prompt,
         ...(resolved.fallbackPrompt ? { fallbackPrompt: resolved.fallbackPrompt } : {}),
         ...(resolved.images.length > 0 ? { images: resolved.images } : {}),
+        ...(resolved.audio.length > 0 ? { audio: resolved.audio } : {}),
+        ...(resolved.documents.length > 0 ? { documents: resolved.documents } : {}),
         ...(resolved.fallbackImages && resolved.fallbackImages.length > 0
           ? { fallbackImages: resolved.fallbackImages }
+          : {}),
+        ...(resolved.fallbackAudio && resolved.fallbackAudio.length > 0
+          ? { fallbackAudio: resolved.fallbackAudio }
+          : {}),
+        ...(resolved.fallbackDocuments && resolved.fallbackDocuments.length > 0
+          ? { fallbackDocuments: resolved.fallbackDocuments }
           : {}),
         session: resolved.sessionLabel,
         cwd: resolved.acpCwd,
@@ -194,6 +225,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
         persist: !resolved.isAuxiliary,
         model: resolved.acpModel,
         thoughtLevel: resolved.effectiveThoughtLevel,
+        ...(resolved.acpMode ? { mode: resolved.acpMode } : {}),
+        ...(resolved.steer ? { steer: true } : {}),
         signal: options.abortSignal,
         permission: resolved.permission,
         ...(resolved.elicitation ? { elicitation: resolved.elicitation } : {}),
@@ -258,7 +291,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
           type: "tool-result",
           toolCallId: tracked.id,
           toolName: tracked.toolName,
-          result: formatToolResult(tracked, finalStatus),
+          result: formatToolResult(tracked, finalStatus, resolved.runtime),
           ...(ERROR_TOOL_STATUSES.has(finalStatus) ? { isError: true } : {}),
           dynamic: true,
         })
@@ -450,7 +483,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
           }
         }
 
-        const emitToolResult = (tracked: TrackedTool, status: string) => {
+        const emitToolResult = (tracked: TrackedTool, status: string, runtimeForTools?: AgentRuntime) => {
           if (tracked.finished) return
           emitToolCallIfNeeded(tracked)
           tracked.finished = true
@@ -458,7 +491,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             type: "tool-result",
             toolCallId: tracked.id,
             toolName: tracked.toolName,
-            result: formatToolResult(tracked, status),
+            result: formatToolResult(tracked, status, runtimeForTools),
             ...(ERROR_TOOL_STATUSES.has(status) ? { isError: true } : {}),
             dynamic: true,
           })
@@ -471,13 +504,68 @@ export class AcpLanguageModel implements LanguageModelV3 {
           let activeRegistry = registry
           let activeResolved = resolved
 
+          const handlePromptEvent = (event: PromptEvent) => {
+            if (closed) return
+            if (event.type === "text" && event.text) {
+              emitText(event.text)
+            } else if (event.type === "thought" && event.text) {
+              emitReasoning(event.text)
+            } else if (event.type === "plan") {
+              if (event.removed) return
+              const rendered = renderPlanToolCall(event)
+              if (!rendered) return
+              closeContentBlocks()
+              const planCallId = `acp-plan-${event.planId}-${++planSeq}`
+              emittedAny = true
+              emit({
+                type: "tool-call",
+                toolCallId: planCallId,
+                toolName: rendered.toolName,
+                input: rendered.inputJson,
+                providerExecuted: true,
+                dynamic: true,
+              })
+              emit({
+                type: "tool-result",
+                toolCallId: planCallId,
+                toolName: rendered.toolName,
+                result: rendered.result,
+                dynamic: true,
+              })
+            } else if (event.type === "tool") {
+              const tracked = updateTrackedTool(tools, event)
+              const status = event.status.toLowerCase()
+              const isTerminal = TERMINAL_TOOL_STATUSES.has(status)
+              const hasMetadata =
+                tracked.rawInput !== undefined ||
+                (tracked.locations !== undefined && tracked.locations.length > 0) ||
+                (tracked.kind !== undefined && Boolean(tracked.title && tracked.title !== tracked.id))
+
+              if (!tracked.called && (hasMetadata || isTerminal)) {
+                emitToolCallIfNeeded(tracked)
+              }
+
+              if (isTerminal) {
+                emitToolResult(tracked, status, activeResolved.runtime)
+              }
+            }
+          }
+
           const runStreamPrompt = () =>
             activeResolved.runtime.prompt({
               prompt: activeResolved.prompt,
               ...(activeResolved.fallbackPrompt ? { fallbackPrompt: activeResolved.fallbackPrompt } : {}),
               ...(activeResolved.images.length > 0 ? { images: activeResolved.images } : {}),
+              ...(activeResolved.audio.length > 0 ? { audio: activeResolved.audio } : {}),
+              ...(activeResolved.documents.length > 0 ? { documents: activeResolved.documents } : {}),
               ...(activeResolved.fallbackImages && activeResolved.fallbackImages.length > 0
                 ? { fallbackImages: activeResolved.fallbackImages }
+                : {}),
+              ...(activeResolved.fallbackAudio && activeResolved.fallbackAudio.length > 0
+                ? { fallbackAudio: activeResolved.fallbackAudio }
+                : {}),
+              ...(activeResolved.fallbackDocuments && activeResolved.fallbackDocuments.length > 0
+                ? { fallbackDocuments: activeResolved.fallbackDocuments }
                 : {}),
               session: activeResolved.sessionLabel,
               cwd: activeResolved.acpCwd,
@@ -485,58 +573,62 @@ export class AcpLanguageModel implements LanguageModelV3 {
               persist: !activeResolved.isAuxiliary,
               model: activeResolved.acpModel,
               thoughtLevel: activeResolved.effectiveThoughtLevel,
+              ...(activeResolved.acpMode ? { mode: activeResolved.acpMode } : {}),
+              ...(activeResolved.steer ? { steer: true } : {}),
               signal: controller.signal,
               permission: activeResolved.permission,
               ...(activeResolved.elicitation ? { elicitation: activeResolved.elicitation } : {}),
-              onEvent: (event: PromptEvent) => {
-                if (closed) return
-                if (event.type === "text" && event.text) {
-                  emitText(event.text)
-                } else if (event.type === "thought" && event.text) {
-                  emitReasoning(event.text)
-                } else if (event.type === "plan") {
-                  if (event.removed) return
-                  const rendered = renderPlanToolCall(event)
-                  if (!rendered) return
-                  closeContentBlocks()
-                  const planCallId = `acp-plan-${event.planId}-${++planSeq}`
-                  emittedAny = true
-                  emit({
-                    type: "tool-call",
-                    toolCallId: planCallId,
-                    toolName: rendered.toolName,
-                    input: rendered.inputJson,
-                    providerExecuted: true,
-                    dynamic: true,
-                  })
-                  emit({
-                    type: "tool-result",
-                    toolCallId: planCallId,
-                    toolName: rendered.toolName,
-                    result: rendered.result,
-                    dynamic: true,
-                  })
-                } else if (event.type === "tool") {
-                  const tracked = updateTrackedTool(tools, event)
-                  const status = event.status.toLowerCase()
-                  const isTerminal = TERMINAL_TOOL_STATUSES.has(status)
-                  const hasMetadata =
-                    tracked.rawInput !== undefined ||
-                    (tracked.locations !== undefined && tracked.locations.length > 0) ||
-                    (tracked.kind !== undefined && Boolean(tracked.title && tracked.title !== tracked.id))
-
-                  if (!tracked.called && (hasMetadata || isTerminal)) {
-                    emitToolCallIfNeeded(tracked)
-                  }
-
-                  if (isTerminal) {
-                    emitToolResult(tracked, status)
-                  }
-                }
-              },
+              onEvent: handlePromptEvent,
             })
 
           try {
+            // If woken by our synthetic background-update marker, stream the
+            // buffered/live unsolicited ACP updates directly without sending a
+            // redundant prompt to the ACP server.
+            if (
+              !activeResolved.isAuxiliary &&
+              activeResolved.isUnsolicitedWake &&
+              typeof activeResolved.runtime.hasUnsolicited === "function" &&
+              activeResolved.runtime.hasUnsolicited(activeResolved.sessionLabel)
+            ) {
+              await activeResolved.runtime.streamUnsolicited(
+                activeResolved.sessionLabel,
+                handlePromptEvent,
+                { signal: controller.signal },
+              )
+              const nextConversation = {
+                count: options.prompt.length,
+                prefix: activeResolved.prefix,
+              }
+              conversations.set(activeResolved.conversationKey, nextConversation)
+              await activeRegistry.sessionStore.setConversation(activeResolved.conversationKey, nextConversation)
+
+              for (const tracked of tools.values()) {
+                if (!tracked.finished) {
+                  emitToolResult(tracked, "completed", activeResolved.runtime)
+                }
+              }
+              closeContentBlocks()
+              emitFinish(
+                { unified: "stop", raw: "unsolicited_update" },
+                estimateUsage(activeResolved.prompt, streamedText, streamedThought),
+              )
+              return
+            }
+
+            // Flush any unsolicited background output that arrived before a real user prompt.
+            if (
+              !activeResolved.isAuxiliary &&
+              typeof activeResolved.runtime.hasUnsolicited === "function" &&
+              activeResolved.runtime.hasUnsolicited(activeResolved.sessionLabel)
+            ) {
+              const buffered = activeResolved.runtime.drainUnsolicited(activeResolved.sessionLabel)
+              for (const event of buffered.events) {
+                handlePromptEvent(event)
+              }
+              if (streamedText) emitText("\n\n")
+            }
+
             let outcome
             try {
               outcome = await runStreamPrompt()
@@ -568,7 +660,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             for (const tracked of tools.values()) {
               if (!tracked.finished) {
                 const finalCall = outcome.toolCalls.find((call) => call.id === tracked.id)
-                emitToolResult(tracked, (finalCall?.status ?? "completed").toLowerCase())
+                emitToolResult(tracked, (finalCall?.status ?? "completed").toLowerCase(), activeResolved.runtime)
               }
             }
 
@@ -594,7 +686,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
 
             for (const tracked of tools.values()) {
               if (!tracked.finished) {
-                emitToolResult(tracked, error instanceof AcpTimeoutError ? "cancelled" : "failed")
+                emitToolResult(tracked, error instanceof AcpTimeoutError ? "cancelled" : "failed", activeResolved.runtime)
               }
             }
 
@@ -671,6 +763,9 @@ export class AcpLanguageModel implements LanguageModelV3 {
       }
     }
 
+    const acpMode = getHeader(options.headers, "x-acp-mode")
+    const steer = getHeader(options.headers, "x-acp-steer") === "1"
+    const maxReplayChars = registry.config.maxReplayChars ?? 48_000
     const agent = registry.config.agents.find((item) => item.name === runtime.name)
     const baseSessionLabel = getHeader(options.headers, "x-acp-session") || `provider:${runtime.name}`
     const requestKind = getHeader(options.headers, "x-acp-kind") || "primary"
@@ -704,25 +799,49 @@ export class AcpLanguageModel implements LanguageModelV3 {
     const newSession = !canContinue
     const pending = canContinue && previous ? stripLeadingAssistant(messages.slice(previous.count)) : messages
     const turnMessages = pending.length > 0 ? pending : messages.slice(-1)
-    const images = await extractImages(turnMessages)
-    const prompt = composePrompt(turnMessages)
-    if (!prompt.trim() && images.length === 0) {
+    const lastUserMessage = [...messages].reverse().find((msg) => msg.role === "user")
+    const isUnsolicitedWake =
+      !isAuxiliary &&
+      lastUserMessage !== undefined &&
+      messageText(lastUserMessage).trim() === ACP_UNSOLICITED_WAKE_TEXT
+
+    const { images, audio, documents } = await extractAttachments(turnMessages)
+    const prompt = composePrompt(turnMessages, canContinue ? 0 : maxReplayChars)
+    if (!prompt.trim() && images.length === 0 && audio.length === 0 && documents.length === 0) {
       throw new Error("Empty prompt")
     }
 
     let fallbackPrompt: string | undefined
     let fallbackImages: PromptImage[] | undefined
+    let fallbackAudio: PromptAudio[] | undefined
+    let fallbackDocuments: PromptDocument[] | undefined
     if (canContinue) {
-      const fullPrompt = composePrompt(messages).trim()
+      const fullPrompt = composePrompt(messages, maxReplayChars).trim()
       if (fullPrompt) {
         fallbackPrompt = fullPrompt
-        fallbackImages = await extractImages(messages)
+        const fullAttachments = await extractAttachments(messages)
+        fallbackImages = fullAttachments.images
+        fallbackAudio = fullAttachments.audio
+        fallbackDocuments = fullAttachments.documents
       }
     }
 
-    const permission = async (_permissionRequest: PermissionRequest) =>
-      runtime.permission === "deny" ? ("deny" as const) : ("allow" as const)
     const headerSessionId = getHeader(options.headers, "x-acp-session")
+    const permission = async (permissionRequest: PermissionRequest): Promise<PermissionOutcome> => {
+      if (
+        !isAuxiliary &&
+        this.#onPermissionQuestion &&
+        isUserInputPermissionRequest(permissionRequest)
+      ) {
+        return this.#onPermissionQuestion({
+          sessionID: headerSessionId,
+          agent: runtime.name,
+          request: permissionRequest,
+          signal: options.abortSignal,
+        })
+      }
+      return runtime.permission === "deny" ? "deny" : "allow"
+    }
     const elicitation =
       !isAuxiliary && this.#onElicitation
         ? (request: ElicitationRequest) =>
@@ -738,16 +857,23 @@ export class AcpLanguageModel implements LanguageModelV3 {
     return {
       runtime,
       acpModel,
+      acpMode: isAuxiliary ? undefined : acpMode,
+      steer: !isAuxiliary && steer,
+      isUnsolicitedWake,
       acpCwd,
       sessionLabel,
       conversationKey,
       isAuxiliary,
       prefix,
       newSession,
-      prompt: prompt.trim() || "See attached image(s).",
+      prompt: prompt.trim() || "See attached file(s).",
       fallbackPrompt,
       images,
+      audio,
+      documents,
       fallbackImages,
+      fallbackAudio,
+      fallbackDocuments,
       permission,
       elicitation,
       effectiveThoughtLevel,
@@ -836,6 +962,22 @@ function mapToolForTui(tracked: TrackedTool): MappedToolCall {
   const location = tracked.locations?.[0]
   const path = location?.path ?? extractDiffPath(tracked.content)
   const rawInput = isRecord(tracked.rawInput) ? tracked.rawInput : undefined
+
+  // Project step-tracking tool calls (e.g. agy's `update_steps`) into native `todowrite`.
+  const updateSteps = extractUpdateStepsTool(title, rawInput)
+  if (updateSteps) {
+    return {
+      toolName: "todowrite",
+      title: "Update checklist",
+      input: { todos: updateSteps.todos },
+    }
+  }
+
+  // Classify native ACP subagent / swarm launches into OpenCode's `subagent` widget.
+  const subagent = classifySubagentTool(title, kind, rawInput)
+  if (subagent) {
+    return subagent
+  }
 
   switch (kind) {
     case "execute":
@@ -948,9 +1090,14 @@ function sanitizeFallbackInput(
   return out
 }
 
-function formatToolResult(tracked: TrackedTool, status: string): NonNullable<JSONValue> {
+function formatToolResult(tracked: TrackedTool, status: string, runtime?: AgentRuntime): NonNullable<JSONValue> {
+  const rawInput = isRecord(tracked.rawInput) ? tracked.rawInput : undefined
+  const updateSteps = extractUpdateStepsTool(tracked.title, rawInput)
+  if (updateSteps && status === "completed") {
+    return updateSteps.summary
+  }
   if (tracked.content !== undefined && tracked.content !== null) {
-    const extracted = extractToolContentText(tracked.content)
+    const extracted = extractToolContentText(tracked.content, runtime)
     if (extracted) return truncateString(extracted)
     const normalized = toJsonValue(tracked.content)
     if (normalized !== null) return truncateJsonValue(normalized)
@@ -970,23 +1117,194 @@ function extractOutputText(rawOutput: unknown): string | undefined {
   return firstString(rawOutput, ["output", "stdout", "content", "text", "result", "message"])
 }
 
-function extractToolContentText(content: unknown): string {
+function extractToolContentText(content: unknown, runtime?: AgentRuntime): string {
   if (typeof content === "string") return content
   if (Array.isArray(content)) {
-    return content.map(extractToolContentText).filter(Boolean).join("\n")
+    return content.map((item) => extractToolContentText(item, runtime)).filter(Boolean).join("\n")
   }
   if (!isRecord(content)) return ""
   if (content.type === "content" && content.content !== undefined) {
-    return extractToolContentText(content.content)
+    return extractToolContentText(content.content, runtime)
   }
   if (content.type === "diff" && typeof content.path === "string") {
-    return `Edited ${content.path}`
+    return formatDiffPreview(content.path, content.oldText, content.newText)
   }
   if (content.type === "terminal" && typeof content.terminalId === "string") {
+    const snapshot = runtime?.peekTerminalOutput?.(content.terminalId)
+    if (snapshot) {
+      const output = snapshot.output.trimEnd()
+      const exitSuffix =
+        snapshot.exitStatus && typeof snapshot.exitStatus.exitCode === "number"
+          ? `\n[exit code ${snapshot.exitStatus.exitCode}]`
+          : snapshot.exitStatus?.signal
+            ? `\n[signal ${snapshot.exitStatus.signal}]`
+            : ""
+      if (output || exitSuffix) return `${output}${exitSuffix}`.trim()
+    }
     return `[terminal ${content.terminalId}]`
   }
   if (typeof content.text === "string") return content.text
   return ""
+}
+
+function formatDiffPreview(path: string, oldText: unknown, newText: unknown): string {
+  const before = typeof oldText === "string" ? oldText : undefined
+  const after = typeof newText === "string" ? newText : undefined
+  if (before === undefined && after === undefined) return `Edited ${path}`
+  if (before === undefined && after !== undefined) {
+    const lines = after.split("\n")
+    const preview = lines.slice(0, 30).map((line) => `+ ${line}`).join("\n")
+    const more = lines.length > 30 ? `\n… (${lines.length - 30} more line(s))` : ""
+    return `Created ${path}\n${preview}${more}`
+  }
+  if (before !== undefined && after !== undefined) {
+    const oldLines = before.split("\n")
+    const newLines = after.split("\n")
+    let start = 0
+    while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
+      start++
+    }
+    let oldEnd = oldLines.length - 1
+    let newEnd = newLines.length - 1
+    while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+      oldEnd--
+      newEnd--
+    }
+    const removed = oldLines.slice(start, oldEnd + 1)
+    const added = newLines.slice(start, newEnd + 1)
+    if (removed.length === 0 && added.length === 0) return `Edited ${path} (no changes)`
+    const diffLines: string[] = [`--- ${path}`, `+++ ${path}`, `@@ line ${start + 1} @@`]
+    for (const line of removed.slice(0, 20)) diffLines.push(`- ${line}`)
+    if (removed.length > 20) diffLines.push(`- … (${removed.length - 20} more removed)`)
+    for (const line of added.slice(0, 20)) diffLines.push(`+ ${line}`)
+    if (added.length > 20) diffLines.push(`+ … (${added.length - 20} more added)`)
+    return diffLines.join("\n")
+  }
+  return `Edited ${path}`
+}
+
+function extractUpdateStepsTool(
+  title: string,
+  rawInput: Record<string, unknown> | undefined,
+): { todos: Array<{ id: string; content: string; status: string }>; summary: string } | undefined {
+  if (!rawInput || !Array.isArray(rawInput.steps)) return undefined
+  const lowerTitle = title.toLowerCase()
+  const looksLikeSteps =
+    lowerTitle.includes("update_steps") ||
+    lowerTitle.includes("update steps") ||
+    rawInput.steps.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.title === "string" &&
+        typeof item.status === "string",
+    )
+  if (!looksLikeSteps) return undefined
+
+  const todos: Array<{ id: string; content: string; status: string }> = []
+  const lines: string[] = []
+  for (let i = 0; i < rawInput.steps.length; i++) {
+    const item = rawInput.steps[i]
+    if (!isRecord(item) || typeof item.title !== "string") continue
+    const status = typeof item.status === "string" ? item.status : "pending"
+    todos.push({ id: `step-${i + 1}`, content: item.title, status })
+    const box =
+      status === "done" || status === "completed"
+        ? "[x]"
+        : status === "in_progress"
+          ? "[~]"
+          : status === "failed"
+            ? "[!]"
+            : status === "skipped"
+              ? "[-]"
+              : "[ ]"
+    lines.push(`${box} ${item.title}`)
+  }
+  if (todos.length === 0) return undefined
+  return { todos, summary: lines.join("\n") }
+}
+
+function classifySubagentTool(
+  title: string,
+  kind: string | undefined,
+  rawInput: Record<string, unknown> | undefined,
+): MappedToolCall | undefined {
+  if (kind && kind !== "other" && kind !== "think") return undefined
+  const lower = title.toLowerCase()
+
+  // 1. Batched or single `invoke_subagent` (agy / generic ACP subagent tools).
+  if (rawInput) {
+    if (Array.isArray(rawInput.Subagents) && rawInput.Subagents.length > 0) {
+      const roles = rawInput.Subagents
+        .map((item) => (isRecord(item) && typeof item.Role === "string" ? item.Role.trim() : ""))
+        .filter(Boolean)
+      const label = roles.length > 0 ? roles.join(", ") : "Subagent batch"
+      return {
+        toolName: "subagent",
+        title: oneLine(`Subagent: ${label}`, 80),
+        input: {
+          description: oneLine(label, 120),
+          count: rawInput.Subagents.length,
+        },
+      }
+    }
+    if (typeof rawInput.Role === "string" && typeof rawInput.Prompt === "string") {
+      const role = rawInput.Role.trim() || "Subagent"
+      const model = typeof rawInput.Model === "string" && rawInput.Model.trim() ? rawInput.Model.trim() : undefined
+      return {
+        toolName: "subagent",
+        title: oneLine(`Subagent: ${role}`, 80),
+        input: {
+          description: oneLine(role, 120),
+          prompt: oneLine(rawInput.Prompt, 200),
+          ...(model ? { model } : {}),
+        },
+      }
+    }
+    // 2. Native `swarm` worker spawn (`action: "add"`).
+    if (
+      typeof rawInput.action === "string" &&
+      rawInput.action.trim().toLowerCase() === "add" &&
+      (lower.includes("swarm") || typeof rawInput.brief === "string" || typeof rawInput.name === "string")
+    ) {
+      const workerName = typeof rawInput.name === "string" && rawInput.name.trim() ? `@${rawInput.name.trim().replace(/^@/, "")}` : "Swarm worker"
+      const model = typeof rawInput.model === "string" && rawInput.model.trim() ? rawInput.model.trim() : undefined
+      const brief = typeof rawInput.brief === "string" ? oneLine(rawInput.brief, 200) : undefined
+      return {
+        toolName: "subagent",
+        title: oneLine(`Swarm: ${workerName}`, 80),
+        input: {
+          description: oneLine(workerName, 120),
+          ...(brief ? { prompt: brief } : {}),
+          ...(model ? { model } : {}),
+        },
+      }
+    }
+    // 3. Claude / Codex / OpenCode ACP `Agent` or `Task` subagent calls.
+    if (
+      (lower === "agent" || lower === "task" || lower.includes("invoke_subagent") || lower.includes("subagent")) &&
+      (typeof rawInput.description === "string" || typeof rawInput.prompt === "string")
+    ) {
+      const desc = firstString(rawInput, ["description", "subagent_type", "role"]) ?? title
+      const prompt = typeof rawInput.prompt === "string" ? oneLine(rawInput.prompt, 200) : undefined
+      return {
+        toolName: "subagent",
+        title: oneLine(`Subagent: ${desc}`, 80),
+        input: {
+          description: oneLine(desc, 120),
+          ...(prompt ? { prompt } : {}),
+        },
+      }
+    }
+  }
+
+  if (lower.includes("invoke_subagent")) {
+    return {
+      toolName: "subagent",
+      title: oneLine(title, 80) || "Subagent",
+      input: sanitizeFallbackInput(rawInput, undefined),
+    }
+  }
+  return undefined
 }
 
 function toJsonValue(value: unknown, depth = 0): JSONValue {
@@ -1063,21 +1381,90 @@ function mapFinishReason(stopReason: unknown): LanguageModelV3FinishReason {
   }
 }
 
-async function extractImages(messages: LanguageModelV3Message[]): Promise<PromptImage[]> {
+async function extractAttachments(messages: LanguageModelV3Message[]): Promise<{
+  images: PromptImage[]
+  audio: PromptAudio[]
+  documents: PromptDocument[]
+}> {
   const images: PromptImage[] = []
+  const audio: PromptAudio[] = []
+  const documents: PromptDocument[] = []
   for (const message of messages) {
     if (message.role !== "user" || !Array.isArray(message.content)) continue
     for (const part of message.content) {
       if (part.type !== "file") continue
-      const mime = typeof part.mediaType === "string" ? part.mediaType : ""
-      if (!mime.startsWith("image/")) continue
-      const encoded = await encodeFileDataToBase64(part.data)
-      if (encoded) {
-        images.push({ data: encoded, mimeType: mime })
+      const mime = typeof part.mediaType === "string" ? part.mediaType : "application/octet-stream"
+      if (mime.startsWith("image/")) {
+        const encoded = await encodeFileDataToBase64(part.data)
+        if (encoded) images.push({ data: encoded, mimeType: mime })
+        continue
       }
+      if (mime.startsWith("audio/")) {
+        const encoded = await encodeFileDataToBase64(part.data)
+        if (encoded) audio.push({ data: encoded, mimeType: mime })
+        continue
+      }
+      const name = typeof part.filename === "string" && part.filename.trim() ? part.filename.trim() : mime
+      const doc = await extractDocumentAttachment(part.data, name, mime)
+      if (doc) documents.push(doc)
     }
   }
-  return images
+  return { images, audio, documents }
+}
+
+async function extractDocumentAttachment(
+  data: unknown,
+  name: string,
+  mimeType: string,
+): Promise<PromptDocument | undefined> {
+  const isTextLike =
+    mimeType.startsWith("text/") ||
+    mimeType === "application/json" ||
+    mimeType === "application/xml" ||
+    mimeType === "application/javascript" ||
+    mimeType === "application/yaml"
+  if (data instanceof URL) {
+    if (data.protocol === "file:") {
+      const filePath = fileURLToPath(data)
+      if (isTextLike) {
+        const text = await fs.readFile(filePath, "utf8").catch(() => undefined)
+        if (text !== undefined && text.length <= 512_000 && !text.includes("\u0000")) {
+          return { name, mimeType, text, uri: data.href }
+        }
+      }
+      return { name, mimeType, uri: data.href }
+    }
+    return { name, mimeType, uri: data.href }
+  }
+  if (data instanceof Uint8Array) {
+    if (isTextLike && data.byteLength <= 512_000) {
+      const text = Buffer.from(data).toString("utf8")
+      if (!text.includes("\u0000")) return { name, mimeType, text }
+    }
+    return { name, mimeType }
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith("file://") || trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      if (trimmed.startsWith("file://") && isTextLike) {
+        const text = await fs.readFile(fileURLToPath(trimmed), "utf8").catch(() => undefined)
+        if (text !== undefined && text.length <= 512_000 && !text.includes("\u0000")) {
+          return { name, mimeType, text, uri: trimmed }
+        }
+      }
+      return { name, mimeType, uri: trimmed }
+    }
+    if (isTextLike) {
+      const dataUrl = trimmed.match(/^data:[^;]+;base64,(.+)$/s)
+      const text = dataUrl ? Buffer.from(dataUrl[1]!, "base64").toString("utf8") : trimmed
+      if (text.length <= 512_000 && !text.includes("\u0000")) {
+        return { name, mimeType, text }
+      }
+    }
+    return { name, mimeType }
+  }
+  return undefined
 }
 
 async function encodeFileDataToBase64(data: unknown): Promise<string | undefined> {
@@ -1129,14 +1516,65 @@ function stripLeadingAssistant(messages: LanguageModelV3Prompt): LanguageModelV3
   return index < messages.length ? messages.slice(index) : [...messages]
 }
 
-function composePrompt(messages: LanguageModelV3Message[]): string {
-  return messages
+/**
+ * Formats OpenCode prompt messages into a single ACP prompt string.
+ * When `maxChars > 0` and the replayed conversation exceeds the budget, keeps
+ * the latest message(s) intact and trims the oldest middle turns so the user's
+ * current request is never cut off by an ACP server's input limit.
+ */
+export function composePrompt(messages: LanguageModelV3Message[], maxChars = 0): string {
+  const rendered = messages
     .map((message) => {
       const text = messageText(message).trim()
-      return text ? `${message.role.toUpperCase()}:\n${text}` : ""
+      return text ? { role: message.role, block: `${message.role.toUpperCase()}:\n${text}` } : undefined
     })
-    .filter(Boolean)
-    .join("\n\n")
+    .filter((entry): entry is { role: LanguageModelV3Message["role"]; block: string } => Boolean(entry))
+
+  if (rendered.length === 0) return ""
+  const full = rendered.map((entry) => entry.block).join("\n\n")
+  if (!maxChars || maxChars <= 0 || full.length <= maxChars) return full
+
+  const head: string[] = []
+  let startIndex = 0
+  if (rendered[0]?.role === "system" && rendered.length > 1) {
+    const sysBudget = Math.min(rendered[0].block.length, Math.max(2_000, Math.floor(maxChars * 0.25)))
+    const sysBlock =
+      rendered[0].block.length > sysBudget
+        ? `${rendered[0].block.slice(0, sysBudget)}\n… [system prompt truncated for replay]`
+        : rendered[0].block
+    head.push(sysBlock)
+    startIndex = 1
+  }
+
+  const remaining = rendered.slice(startIndex)
+  if (remaining.length === 0) return head.join("\n\n")
+
+  // Always preserve the newest turn verbatim; fill remaining budget backwards from newest to oldest.
+  const latest = remaining[remaining.length - 1]!.block
+  const headChars = head.reduce((sum, item) => sum + item.length + 2, 0)
+  const markerReserve = 80
+  let budget = Math.max(0, maxChars - headChars - latest.length - markerReserve)
+
+  const tail: string[] = [latest]
+  let keptMiddle = 0
+  for (let i = remaining.length - 2; i >= 0; i--) {
+    const candidate = remaining[i]!.block
+    if (candidate.length + 2 <= budget) {
+      tail.unshift(candidate)
+      budget -= candidate.length + 2
+      keptMiddle++
+    } else {
+      break
+    }
+  }
+
+  const omitted = remaining.length - 1 - keptMiddle
+  const parts = [...head]
+  if (omitted > 0) {
+    parts.push(`[... ${omitted} earlier message(s) omitted to fit ACP replay limit ...]`)
+  }
+  parts.push(...tail)
+  return parts.join("\n\n")
 }
 
 function messageText(message: LanguageModelV3Message): string {

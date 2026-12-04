@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
 export type PermissionPolicy = "allow" | "deny" | "opencode"
+export type SteerMode = "auto" | "steer" | "queue"
 
 export interface AcpAgentConfig {
   name: string
@@ -18,8 +19,14 @@ export interface AcpAgentConfig {
   models?: string[]
   /** Default ACP thinking / effort level value to select for sessions. */
   thoughtLevel?: string
+  /** Default ACP session mode value (via `category: "mode"` configOption or `session/set_mode`). */
+  mode?: string
   /** Extra directories to pass via ACP `additionalDirectories` when supported. */
   additionalDirectories?: string[]
+  /** Allow agent `fs/read_text_file` & `fs/write_text_file` outside session roots (default true). */
+  allowPathsOutsideCwd?: boolean
+  /** Mid-turn prompt steering behavior: `auto` steers when requested, `steer` always steers, `queue` always queues. */
+  steerMode?: SteerMode
   /** Override global OpenCode skill mirroring for this agent. */
   skills?: boolean
   /** Override global ACP slash-command registration for this agent. */
@@ -52,6 +59,12 @@ export interface AcpConfig {
   commands?: boolean
   /** Advertise ACP form elicitation and route `elicitation/create` to OpenCode's question UI (default true). */
   elicitation?: boolean
+  /** Automatically wake idle OpenCode sessions when an ACP agent pushes unsolicited background updates (default true). */
+  unsolicitedWake?: boolean
+  /** Max live idle ACP sessions kept open per agent before LRU eviction via `session/close` (default 20, 0 disables). */
+  maxSessions?: number
+  /** Max character budget for fallback history replay when creating a fresh ACP session (default 48000, 0 disables). */
+  maxReplayChars?: number
   provider: AcpProviderConfig
 }
 
@@ -60,6 +73,8 @@ const DEFAULT_TIMEOUT = 10 * 60_000
 const DEFAULT_MAX_TIMEOUT = 0
 const DEFAULT_MODEL_CACHE_TTL_MS = 24 * 60 * 60_000
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60_000
+const DEFAULT_MAX_SESSIONS = 20
+const DEFAULT_MAX_REPLAY_CHARS = 48_000
 const DEFAULT_PROVIDER_PORT = 4317
 
 /**
@@ -87,6 +102,9 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
   const skills = parseSkillsOption(options?.skills ?? file.skills)
   const commands = booleanValue(options?.commands ?? file.commands, true)
   const elicitation = booleanValue(options?.elicitation ?? file.elicitation, true)
+  const unsolicitedWake = booleanValue(options?.unsolicitedWake ?? file.unsolicitedWake, true)
+  const maxSessions = timeoutValue(options?.maxSessions ?? file.maxSessions, DEFAULT_MAX_SESSIONS)
+  const maxReplayChars = timeoutValue(options?.maxReplayChars ?? file.maxReplayChars, DEFAULT_MAX_REPLAY_CHARS)
 
   const names = Object.keys(rawAgents)
   if (names.length === 0) {
@@ -126,6 +144,9 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
     skills,
     commands,
     elicitation,
+    unsolicitedWake,
+    maxSessions,
+    maxReplayChars,
     provider,
   }
 }
@@ -176,7 +197,10 @@ function normalizeAgent(name: string, raw: unknown, fallbackPermission: Permissi
     ...(typeof raw.model === "string" && raw.model.trim() ? { model: raw.model.trim() } : {}),
     ...(Array.isArray(raw.models) ? { models: raw.models.map(String).filter((value) => value.trim()) } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(typeof raw.mode === "string" && raw.mode.trim() ? { mode: raw.mode.trim() } : {}),
     ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    ...(typeof raw.allowPathsOutsideCwd === "boolean" ? { allowPathsOutsideCwd: raw.allowPathsOutsideCwd } : {}),
+    ...(parseSteerMode(raw.steerMode) ? { steerMode: parseSteerMode(raw.steerMode) } : {}),
     ...(typeof raw.skills === "boolean" ? { skills: raw.skills } : {}),
     ...(typeof raw.commands === "boolean" ? { commands: raw.commands } : {}),
   }
@@ -195,6 +219,11 @@ function readConfigFile(): Record<string, any> {
 
 function parsePermission(value: unknown): PermissionPolicy | undefined {
   if (value === "allow" || value === "deny" || value === "opencode") return value
+  return undefined
+}
+
+function parseSteerMode(value: unknown): SteerMode | undefined {
+  if (value === "auto" || value === "steer" || value === "queue") return value
   return undefined
 }
 

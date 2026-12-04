@@ -7,6 +7,7 @@ import {
   AcpRpcError,
   AcpTimeoutError,
   flattenConfigOptions,
+  modeConfigOption,
   modelConfigOption,
   thoughtLevelConfigOption,
 } from "./acp/protocol"
@@ -31,6 +32,18 @@ export interface PromptImage {
   mimeType: string
 }
 
+export interface PromptAudio {
+  data: string
+  mimeType: string
+}
+
+export interface PromptDocument {
+  name: string
+  mimeType: string
+  text?: string
+  uri?: string
+}
+
 export interface PromptInput {
   prompt: string
   /** Full conversation replay prompt used automatically if session resume fails and a fresh session is created. */
@@ -39,8 +52,14 @@ export interface PromptInput {
   cwd: string
   files?: string[]
   images?: PromptImage[]
+  /** Audio attachments to send via ACP `audio` content blocks when advertised. */
+  audio?: PromptAudio[]
+  /** Text/document attachments to send via ACP `resource` or `resource_link` blocks. */
+  documents?: PromptDocument[]
   /** Images matching `fallbackPrompt`, used if session resume falls back to a fresh session. */
   fallbackImages?: PromptImage[]
+  fallbackAudio?: PromptAudio[]
+  fallbackDocuments?: PromptDocument[]
   timeout?: number
   newSession?: boolean
   /** Whether to persist this session ID on disk for resume across reloads (default true). */
@@ -49,6 +68,10 @@ export interface PromptInput {
   model?: string
   /** ACP thinking / effort level value to select for this session before prompting. */
   thoughtLevel?: string
+  /** ACP session mode value to select for this session before prompting. */
+  mode?: string
+  /** When true and a turn is already running on this session, try sending a mid-turn steer prompt instead of queueing or cancelling. */
+  steer?: boolean
   signal?: AbortSignal
   permission: (request: PermissionRequest) => Promise<PermissionOutcome>
   elicitation?: (request: ElicitationRequest) => Promise<ElicitationResponse>
@@ -90,6 +113,7 @@ export interface PromptOutcome {
   durationMs: number
   model?: string
   thoughtLevel?: string
+  mode?: string
   agentInfo?: InitializeResult["agentInfo"]
 }
 
@@ -102,6 +126,7 @@ export interface SessionSummary {
   createdAt: string
   model?: string
   thoughtLevel?: string
+  mode?: string
 }
 
 export interface AgentSummary {
@@ -114,8 +139,10 @@ export interface AgentSummary {
   permission: string
   model?: string
   thoughtLevel?: string
+  mode?: string
   modelCount: number
   thoughtLevelCount: number
+  modeCount: number
   lastError?: string
 }
 
@@ -126,8 +153,25 @@ interface SessionState {
   cwd: string
   turns: number
   createdAt: string
+  lastUsedAt: number
   model?: string
   thoughtLevel?: string
+  mode?: string
+}
+
+interface UnsolicitedInbox {
+  events: PromptEvent[]
+  usage?: PromptResult["usage"]
+  lastEventAt: number
+  settled: boolean
+  wakeNotified: boolean
+  wakeTimer?: ReturnType<typeof setTimeout>
+  settleTimer?: ReturnType<typeof setTimeout>
+  listeners: Set<(item: PromptEvent | { type: "settled"; usage?: PromptResult["usage"] }) => void>
+  lastMessageId?: string
+  emittedText: boolean
+  lastThoughtMessageId?: string
+  emittedThought: boolean
 }
 
 export interface AgentRegistryOptions {
@@ -137,6 +181,8 @@ export interface AgentRegistryOptions {
   advertiseElicitation?: boolean
   /** Invoked whenever an agent advertises an updated list of ACP slash commands. */
   onAvailableCommands?: (agent: string, commands: AvailableCommand[]) => void
+  /** Invoked when an idle ACP session emits unsolicited background updates (e.g. a background subagent waking up). */
+  onUnsolicitedUpdate?: (agent: string, sessionLabel: string) => void
 }
 
 export class AgentRegistry {
@@ -166,6 +212,7 @@ export class AgentRegistry {
         new AgentRuntime(agent, config.timeout, this.#log, {
           maxTimeout: config.maxTimeout ?? 0,
           modelCacheTtlMs: config.modelCacheTtlMs ?? 0,
+          maxSessions: config.maxSessions ?? 20,
           sessionStore: this.sessionStore,
           ...(skillsEnabled && options?.skillsDir ? { skillsDir: options.skillsDir } : {}),
           advertiseElicitation: options?.advertiseElicitation ?? config.elicitation ?? false,
@@ -173,6 +220,12 @@ export class AgentRegistry {
             ? {
                 onAvailableCommands: (commands: AvailableCommand[]) =>
                   options.onAvailableCommands!(agent.name, commands),
+              }
+            : {}),
+          ...(options?.onUnsolicitedUpdate && config.unsolicitedWake !== false
+            ? {
+                onUnsolicitedUpdate: (sessionLabel: string) =>
+                  options.onUnsolicitedUpdate!(agent.name, sessionLabel),
               }
             : {}),
         }),
@@ -241,10 +294,12 @@ export class AgentRuntime {
   readonly #timeout: number
   readonly #maxTimeout: number
   readonly #modelCacheTtlMs: number
+  readonly #maxSessions: number
   readonly #sessionStore: SessionStore
   readonly #skillsDir?: string
   readonly #advertiseElicitation: boolean
   readonly #onAvailableCommands?: (commands: AvailableCommand[]) => void
+  readonly #onUnsolicitedUpdate?: (sessionLabel: string) => void
   readonly #log: (level: "info" | "warn" | "error", message: string) => void
   #connection?: AcpConnection
   #connecting?: Promise<AcpConnection>
@@ -255,8 +310,10 @@ export class AgentRuntime {
   #status: AgentStatus = "idle"
   #lastError?: string
   #sessions = new Map<string, SessionState>()
+  #sessionIdToLabel = new Map<string, string>()
+  #unsolicited = new Map<string, UnsolicitedInbox>()
   #sessionQueues = new Map<string, { tail: Promise<unknown>; depth: number }>()
-  #activeTurns = new Map<string, { label: string; sessionId: string; controller: AbortController }>()
+  #activeTurns = new Map<string, Set<{ label: string; sessionId: string; controller: AbortController }>>()
   #permissions = new Map<string, (request: PermissionRequest) => Promise<PermissionOutcome>>()
   #elicitations = new Map<string, (request: ElicitationRequest) => Promise<ElicitationResponse>>()
   #availableCommands: AvailableCommand[] = []
@@ -267,6 +324,10 @@ export class AgentRuntime {
   #thoughtLevelsByModel = new Map<string, ModelOption[]>()
   #thoughtLevelConfigId?: string
   #currentThoughtLevel?: string
+  #modeOptions: ModelOption[] = []
+  #modeConfigId?: string
+  #currentMode?: string
+  #usesLegacyModes = false
   #modelDiscovery?: Promise<ModelOption[]>
 
   constructor(
@@ -276,10 +337,12 @@ export class AgentRuntime {
     options?: {
       maxTimeout?: number
       modelCacheTtlMs?: number
+      maxSessions?: number
       sessionStore?: SessionStore
       skillsDir?: string
       advertiseElicitation?: boolean
       onAvailableCommands?: (commands: AvailableCommand[]) => void
+      onUnsolicitedUpdate?: (sessionLabel: string) => void
     },
   ) {
     this.name = config.name
@@ -287,10 +350,12 @@ export class AgentRuntime {
     this.#timeout = timeout
     this.#maxTimeout = options?.maxTimeout ?? 0
     this.#modelCacheTtlMs = options?.modelCacheTtlMs ?? 0
+    this.#maxSessions = options?.maxSessions ?? 20
     this.#sessionStore = options?.sessionStore ?? new SessionStore({ ttlMs: 0 })
     this.#skillsDir = options?.skillsDir
     this.#advertiseElicitation = options?.advertiseElicitation ?? false
     this.#onAvailableCommands = options?.onAvailableCommands
+    this.#onUnsolicitedUpdate = options?.onUnsolicitedUpdate
     this.#log = log
   }
 
@@ -322,8 +387,107 @@ export class AgentRuntime {
     return this.#config.thoughtLevel ?? this.#currentThoughtLevel
   }
 
+  get modes(): ModelOption[] {
+    return [...this.#modeOptions]
+  }
+
+  get defaultMode(): string | undefined {
+    return this.#config.mode ?? this.#currentMode
+  }
+
   get availableCommands(): AvailableCommand[] {
     return this.#availableCommands.map((cmd) => ({ ...cmd }))
+  }
+
+  peekTerminalOutput(
+    terminalId: string,
+  ): { output: string; truncated: boolean; exitStatus?: { exitCode?: number | null; signal?: string | null } } | undefined {
+    return this.#connection?.peekTerminalOutput(terminalId)
+  }
+
+  /** Whether this session has buffered or live unsolicited updates emitted while idle. */
+  hasUnsolicited(label: string): boolean {
+    const inbox = this.#unsolicited.get(label)
+    return Boolean(inbox && (inbox.events.length > 0 || !inbox.settled))
+  }
+
+  /** Drain currently buffered unsolicited updates without waiting for more. */
+  drainUnsolicited(label: string): { events: PromptEvent[]; usage?: PromptResult["usage"]; settled: boolean } {
+    const inbox = this.#unsolicited.get(label)
+    if (!inbox) return { events: [], settled: true }
+    const events = inbox.events.splice(0)
+    const usage = inbox.usage
+    inbox.usage = undefined
+    inbox.wakeNotified = false
+    if (inbox.settled && inbox.listeners.size === 0) {
+      this.#clearUnsolicited(label)
+    }
+    return { events, ...(usage ? { usage } : {}), settled: inbox.settled }
+  }
+
+  /**
+   * Replays buffered unsolicited updates and tails live updates until the
+   * background burst settles (`usage_update` or a quiet window) or is aborted.
+   */
+  async streamUnsolicited(
+    label: string,
+    onEvent: (event: PromptEvent) => void,
+    options?: { signal?: AbortSignal; settleMs?: number },
+  ): Promise<{ usage?: PromptResult["usage"]; eventCount: number }> {
+    const inbox = this.#unsolicited.get(label)
+    if (!inbox) return { eventCount: 0 }
+
+    let eventCount = 0
+    for (const event of inbox.events.splice(0)) {
+      eventCount++
+      onEvent(event)
+    }
+
+    if (inbox.settled || options?.signal?.aborted) {
+      const usage = inbox.usage
+      inbox.usage = undefined
+      this.#clearUnsolicited(label)
+      return { ...(usage ? { usage } : {}), eventCount }
+    }
+
+    const settleMs = options?.settleMs ?? 1_500
+    return await new Promise<{ usage?: PromptResult["usage"]; eventCount: number }>((resolveWait) => {
+      let done = false
+      let quietTimer: ReturnType<typeof setTimeout> | undefined
+
+      const finish = (usage?: PromptResult["usage"]) => {
+        if (done) return
+        done = true
+        if (quietTimer) clearTimeout(quietTimer)
+        options?.signal?.removeEventListener("abort", onAbort)
+        inbox.listeners.delete(listener)
+        if (inbox.events.length === 0 && inbox.listeners.size === 0) {
+          this.#clearUnsolicited(label)
+        }
+        resolveWait({ ...(usage ?? inbox.usage ? { usage: usage ?? inbox.usage } : {}), eventCount })
+      }
+
+      const armQuiet = () => {
+        if (quietTimer) clearTimeout(quietTimer)
+        quietTimer = setTimeout(() => finish(inbox.usage), settleMs)
+      }
+
+      const onAbort = () => finish(inbox.usage)
+      const listener = (item: PromptEvent | { type: "settled"; usage?: PromptResult["usage"] }) => {
+        if (done) return
+        if (item.type === "settled") {
+          finish(item.usage)
+          return
+        }
+        eventCount++
+        onEvent(item)
+        armQuiet()
+      }
+
+      inbox.listeners.add(listener)
+      options?.signal?.addEventListener("abort", onAbort, { once: true })
+      armQuiet()
+    })
   }
 
   /**
@@ -365,6 +529,7 @@ export class AgentRuntime {
         const thoughtOpt = thoughtLevelConfigOption(configOptions)
         this.#captureModelOptions(modelOpt)
         this.#captureThoughtLevelOptions(thoughtOpt, typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined)
+        this.#captureModeOptions(modeConfigOption(configOptions), (created as { modes?: unknown }).modes)
 
         const initialModel = this.#currentModel
         const initialThoughtLevel = this.#currentThoughtLevel
@@ -420,6 +585,13 @@ export class AgentRuntime {
     return session.thoughtLevel ?? thoughtLevel
   }
 
+  /** Change the ACP interaction/runtime mode for an existing (or newly created) session. */
+  async setMode(label: string, mode: string, cwd: string): Promise<string> {
+    const connection = await this.#connect()
+    const { session } = await this.#ensureSession(connection, label, cwd, false, undefined, undefined, true, mode)
+    return session.mode ?? mode
+  }
+
   summary(): AgentSummary {
     const connection = this.#connection
     return {
@@ -432,8 +604,10 @@ export class AgentRuntime {
       permission: this.#config.permission,
       model: this.defaultModel,
       ...(this.defaultThoughtLevel ? { thoughtLevel: this.defaultThoughtLevel } : {}),
+      ...(this.defaultMode ? { mode: this.defaultMode } : {}),
       modelCount: this.#modelOptions.length,
       thoughtLevelCount: this.#thoughtLevelOptions.length,
+      modeCount: this.#modeOptions.length,
       ...(this.#lastError ? { lastError: this.#lastError } : {}),
     }
   }
@@ -448,6 +622,7 @@ export class AgentRuntime {
       createdAt: state.createdAt,
       ...(state.model ? { model: state.model } : {}),
       ...(state.thoughtLevel ? { thoughtLevel: state.thoughtLevel } : {}),
+      ...(state.mode ? { mode: state.mode } : {}),
     }))
   }
 
@@ -468,6 +643,34 @@ export class AgentRuntime {
       throw new Error(`ACP agent "${this.name}" has been disposed`)
     }
     const key = input.session
+
+    // Mid-turn steering: when a turn is already running on this session and
+    // steering is enabled, send a concurrent `session/prompt` instead of
+    // cancelling running subagents or waiting for the whole turn to finish.
+    const wantSteer =
+      !input.newSession &&
+      ((input.steer === true && this.#config.steerMode !== "queue") || this.#config.steerMode === "steer")
+    const activeSet = this.#activeTurns.get(key)
+    const liveSession = this.#sessions.get(key)
+    if (wantSteer && activeSet && activeSet.size > 0 && liveSession && this.#connection?.alive) {
+      this.#inFlight++
+      try {
+        return await this.#runSteerPrompt(this.#connection, liveSession, input)
+      } catch (error) {
+        if (error instanceof AcpRpcError && !(error as { __acpEmittedOutput?: boolean })?.__acpEmittedOutput) {
+          this.#log(
+            "info",
+            `[${this.name}] agent rejected concurrent steer prompt (${error.message}); falling back to session queue`,
+          )
+        } else {
+          throw error
+        }
+      } finally {
+        this.#inFlight = Math.max(0, this.#inFlight - 1)
+        this.#maybeFinishDrain()
+      }
+    }
+
     let entry = this.#sessionQueues.get(key)
     if (!entry) {
       entry = { tail: Promise.resolve(), depth: 0 }
@@ -505,24 +708,32 @@ export class AgentRuntime {
 
   async cancel(label?: string): Promise<boolean> {
     if (label) {
-      const active = this.#activeTurns.get(label)
-      if (!active) return false
-      this.#connection?.cancel(active.sessionId)
-      active.controller.abort()
+      const activeSet = this.#activeTurns.get(label)
+      if (!activeSet || activeSet.size === 0) return false
+      for (const active of activeSet) {
+        this.#connection?.cancel(active.sessionId)
+        active.controller.abort()
+      }
       return true
     }
     if (this.#activeTurns.size === 0) return false
-    for (const active of this.#activeTurns.values()) {
-      this.#connection?.cancel(active.sessionId)
-      active.controller.abort()
+    let cancelledAny = false
+    for (const activeSet of this.#activeTurns.values()) {
+      for (const active of activeSet) {
+        this.#connection?.cancel(active.sessionId)
+        active.controller.abort()
+        cancelledAny = true
+      }
     }
-    return true
+    return cancelledAny
   }
 
   async reset(label: string): Promise<boolean> {
     await this.cancel(label)
+    this.#clearUnsolicited(label)
     const existing = this.#sessions.get(label)
     const deleted = this.#sessions.delete(label)
+    if (existing) this.#sessionIdToLabel.delete(existing.sessionId)
     const hadPersisted = await this.#sessionStore.getSession(this.#sessionKey(label))
     await this.#sessionStore.deleteSession(this.#sessionKey(label))
     if (existing && this.#connection?.alive) {
@@ -558,6 +769,7 @@ export class AgentRuntime {
     }
     this.#disposed = true
     this.#draining = false
+    for (const label of [...this.#unsolicited.keys()]) this.#clearUnsolicited(label)
     await this.cancel()
     const connection = this.#connection
     this.#connection = undefined
@@ -608,6 +820,7 @@ export class AgentRuntime {
         input.model,
         input.thoughtLevel,
         persist,
+        input.mode,
       )
       session = ensured.session
       fresh = ensured.fresh
@@ -615,15 +828,18 @@ export class AgentRuntime {
       if (!connection.alive || isRecoverableConnectionError(error)) {
         this.#dropConnection(connection, error)
       } else if (error instanceof AcpRpcError || error instanceof AcpTimeoutError) {
+        const dropped = this.#sessions.get(input.session)
         this.#sessions.delete(input.session)
+        if (dropped) this.#sessionIdToLabel.delete(dropped.sessionId)
       }
       throw error
     }
+    session.lastUsedAt = Date.now()
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     input.signal?.addEventListener("abort", onAbort, { once: true })
     const turn = { label: input.session, sessionId: session.sessionId, controller }
-    this.#activeTurns.set(input.session, turn)
+    this.#addActiveTurn(input.session, turn)
     this.#permissions.set(session.sessionId, input.permission)
     if (input.elicitation) {
       this.#elicitations.set(session.sessionId, input.elicitation)
@@ -633,9 +849,19 @@ export class AgentRuntime {
     const useFallback = fresh && !input.newSession && input.fallbackPrompt !== undefined
     const promptText = useFallback ? input.fallbackPrompt! : input.prompt
     const promptImages = useFallback ? input.fallbackImages : input.images
+    const promptAudio = useFallback ? input.fallbackAudio : input.audio
+    const promptDocuments = useFallback ? input.fallbackDocuments : input.documents
 
     try {
-      const prompt = await buildPrompt(promptText, input.files, promptImages, input.cwd, connection.init)
+      const prompt = await buildPrompt(
+        promptText,
+        input.files,
+        promptImages,
+        promptAudio,
+        promptDocuments,
+        input.cwd,
+        connection.init,
+      )
       let lastMessageId: string | undefined
       let emittedText = false
       let lastThoughtMessageId: string | undefined
@@ -685,6 +911,7 @@ export class AgentRuntime {
         },
       })
       session.turns++
+      session.lastUsedAt = Date.now()
       if (persist) await this.#persistSession(input.session, session)
       if (input.signal?.aborted) result.cancelled = true
       return {
@@ -699,16 +926,21 @@ export class AgentRuntime {
         durationMs: Date.now() - started,
         ...(session.model ? { model: session.model } : {}),
         ...(session.thoughtLevel ? { thoughtLevel: session.thoughtLevel } : {}),
+        ...(session.mode ? { mode: session.mode } : {}),
         ...(connection.init?.agentInfo ? { agentInfo: connection.init.agentInfo } : {}),
       }
     } catch (error) {
       if (error instanceof AcpTimeoutError) {
+        const dropped = this.#sessions.get(input.session)
         this.#sessions.delete(input.session)
+        if (dropped) this.#sessionIdToLabel.delete(dropped.sessionId)
         if (!connection.alive) this.#dropConnection(connection, error)
       } else if (!connection.alive || isRecoverableConnectionError(error)) {
         this.#dropConnection(connection, error)
       } else if (error instanceof AcpRpcError) {
+        const dropped = this.#sessions.get(input.session)
         this.#sessions.delete(input.session)
+        if (dropped) this.#sessionIdToLabel.delete(dropped.sessionId)
       }
       if (emittedOutput && error && typeof error === "object") {
         ;(error as { __acpEmittedOutput?: boolean }).__acpEmittedOutput = true
@@ -722,10 +954,300 @@ export class AgentRuntime {
       if (input.elicitation && this.#elicitations.get(session.sessionId) === input.elicitation) {
         this.#elicitations.delete(session.sessionId)
       }
-      if (this.#activeTurns.get(input.session) === turn) {
-        this.#activeTurns.delete(input.session)
+      this.#removeActiveTurn(input.session, turn)
+    }
+  }
+
+  async #runSteerPrompt(
+    connection: AcpConnection,
+    session: SessionState,
+    input: PromptInput,
+  ): Promise<PromptOutcome> {
+    const started = Date.now()
+    const persist = input.persist !== false
+    session.lastUsedAt = Date.now()
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    input.signal?.addEventListener("abort", onAbort, { once: true })
+    const turn = { label: input.session, sessionId: session.sessionId, controller }
+    this.#addActiveTurn(input.session, turn)
+    const prevPermission = this.#permissions.get(session.sessionId)
+    const prevElicitation = this.#elicitations.get(session.sessionId)
+    this.#permissions.set(session.sessionId, input.permission)
+    if (input.elicitation) this.#elicitations.set(session.sessionId, input.elicitation)
+
+    let emittedOutput = false
+    try {
+      const prompt = await buildPrompt(
+        input.prompt,
+        input.files,
+        input.images,
+        input.audio,
+        input.documents,
+        input.cwd,
+        connection.init,
+      )
+      let lastMessageId: string | undefined
+      let emittedText = false
+      let lastThoughtMessageId: string | undefined
+      let emittedThought = false
+      const result = await connection.prompt({
+        sessionId: session.sessionId,
+        prompt,
+        signal: controller.signal,
+        timeout: input.timeout ?? this.#timeout,
+        maxTimeout: this.#maxTimeout,
+        onUpdate: (update) => {
+          if (update?.sessionUpdate === "agent_message_chunk") {
+            const text = textOf(update.content)
+            if (text) {
+              const msgId = update.messageId ?? undefined
+              const prefix =
+                msgId !== undefined && msgId !== lastMessageId && emittedText ? "\n\n" : ""
+              lastMessageId = msgId
+              emittedText = true
+              emittedOutput = true
+              input.onEvent?.({ type: "text", text: `${prefix}${text}` })
+            }
+            return
+          }
+          if (update?.sessionUpdate === "agent_thought_chunk") {
+            const text = textOf(update.content)
+            if (text) {
+              const msgId = update.messageId ?? undefined
+              const prefix =
+                msgId !== undefined && msgId !== lastThoughtMessageId && emittedThought ? "\n\n" : ""
+              lastThoughtMessageId = msgId
+              emittedThought = true
+              emittedOutput = true
+              input.onEvent?.({ type: "thought", text: `${prefix}${text}` })
+            }
+            return
+          }
+          if (
+            update?.sessionUpdate === "tool_call" ||
+            update?.sessionUpdate === "tool_call_update" ||
+            update?.sessionUpdate === "plan" ||
+            update?.sessionUpdate === "plan_update"
+          ) {
+            emittedOutput = true
+          }
+          this.#forward(update, input.onEvent)
+        },
+      })
+      session.turns++
+      session.lastUsedAt = Date.now()
+      if (persist) await this.#persistSession(input.session, session)
+      if (input.signal?.aborted) result.cancelled = true
+      return {
+        agent: this.name,
+        session: input.session,
+        sessionId: session.sessionId,
+        text: result.text,
+        ...(result.thought ? { thought: result.thought } : {}),
+        stopReason: result.cancelled ? "cancelled" : result.stopReason,
+        toolCalls: result.toolCalls,
+        ...(result.usage ? { usage: result.usage } : {}),
+        durationMs: Date.now() - started,
+        ...(session.model ? { model: session.model } : {}),
+        ...(session.thoughtLevel ? { thoughtLevel: session.thoughtLevel } : {}),
+        ...(session.mode ? { mode: session.mode } : {}),
+        ...(connection.init?.agentInfo ? { agentInfo: connection.init.agentInfo } : {}),
+      }
+    } catch (error) {
+      if (emittedOutput && error && typeof error === "object") {
+        ;(error as { __acpEmittedOutput?: boolean }).__acpEmittedOutput = true
+      }
+      throw error
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort)
+      if (this.#permissions.get(session.sessionId) === input.permission) {
+        if (prevPermission) this.#permissions.set(session.sessionId, prevPermission)
+        else this.#permissions.delete(session.sessionId)
+      }
+      if (input.elicitation && this.#elicitations.get(session.sessionId) === input.elicitation) {
+        if (prevElicitation) this.#elicitations.set(session.sessionId, prevElicitation)
+        else this.#elicitations.delete(session.sessionId)
+      }
+      this.#removeActiveTurn(input.session, turn)
+    }
+  }
+
+  #addActiveTurn(label: string, turn: { label: string; sessionId: string; controller: AbortController }): void {
+    let set = this.#activeTurns.get(label)
+    if (!set) {
+      set = new Set()
+      this.#activeTurns.set(label, set)
+    }
+    set.add(turn)
+  }
+
+  #removeActiveTurn(label: string, turn: { label: string; sessionId: string; controller: AbortController }): void {
+    const set = this.#activeTurns.get(label)
+    if (!set) return
+    set.delete(turn)
+    if (set.size === 0) this.#activeTurns.delete(label)
+  }
+
+  #clearUnsolicited(label: string): void {
+    const inbox = this.#unsolicited.get(label)
+    if (!inbox) return
+    if (inbox.wakeTimer) clearTimeout(inbox.wakeTimer)
+    if (inbox.settleTimer) clearTimeout(inbox.settleTimer)
+    this.#unsolicited.delete(label)
+  }
+
+  #handleConnectionSessionUpdate(sessionId: string, update: any): void {
+    if (update?.sessionUpdate === "config_option_update") {
+      const options = asConfigOptions(update.configOptions)
+      const modelOpt = modelConfigOption(options)
+      this.#captureModelOptions(modelOpt)
+      this.#captureThoughtLevelOptions(
+        thoughtLevelConfigOption(options),
+        typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined,
+      )
+      this.#captureModeOptions(modeConfigOption(options))
+      return
+    }
+    if (update?.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+      this.#currentMode = update.currentModeId
+      const label = this.#sessionIdToLabel.get(sessionId)
+      if (label) {
+        const state = this.#sessions.get(label)
+        if (state) state.mode = update.currentModeId
+      }
+      return
+    }
+
+    const label = this.#sessionIdToLabel.get(sessionId)
+    if (!label) return
+    const activeSet = this.#activeTurns.get(label)
+    if (activeSet && activeSet.size > 0) return
+
+    // Idle session received an unsolicited update (e.g. background subagent or scheduled wake).
+    const kind = update?.sessionUpdate
+    if (
+      kind !== "agent_message_chunk" &&
+      kind !== "agent_thought_chunk" &&
+      kind !== "tool_call" &&
+      kind !== "tool_call_update" &&
+      kind !== "plan" &&
+      kind !== "plan_update" &&
+      kind !== "plan_removed" &&
+      kind !== "usage_update"
+    ) {
+      return
+    }
+
+    let inbox = this.#unsolicited.get(label)
+    if (!inbox) {
+      inbox = {
+        events: [],
+        lastEventAt: Date.now(),
+        settled: false,
+        wakeNotified: false,
+        listeners: new Set(),
+        emittedText: false,
+        emittedThought: false,
+      }
+      this.#unsolicited.set(label, inbox)
+    }
+
+    inbox.lastEventAt = Date.now()
+    const notifyWake = () => {
+      if (inbox!.wakeNotified || this.#disposed || this.#draining) return
+      inbox!.wakeNotified = true
+      if (inbox!.wakeTimer) {
+        clearTimeout(inbox!.wakeTimer)
+        inbox!.wakeTimer = undefined
+      }
+      try {
+        this.#onUnsolicitedUpdate?.(label)
+      } catch (error) {
+        this.#log("warn", `[${this.name}] unsolicited wake callback failed: ${errorMessage(error)}`)
       }
     }
+
+    const pushEvent = (event: PromptEvent) => {
+      inbox!.settled = false
+      if (inbox!.listeners.size > 0) {
+        for (const listener of inbox!.listeners) {
+          try {
+            listener(event)
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        inbox!.events.push(event)
+        if (inbox!.events.length > 500) inbox!.events.shift()
+      }
+
+      if (!inbox!.wakeNotified && !inbox!.wakeTimer) {
+        inbox!.wakeTimer = setTimeout(notifyWake, 120)
+        inbox!.wakeTimer.unref?.()
+      }
+      if (inbox!.settleTimer) clearTimeout(inbox!.settleTimer)
+      inbox!.settleTimer = setTimeout(() => {
+        if (!this.#unsolicited.has(label)) return
+        inbox!.settled = true
+        for (const listener of inbox!.listeners) {
+          try {
+            listener({ type: "settled", ...(inbox!.usage ? { usage: inbox!.usage } : {}) })
+          } catch {
+            // ignore
+          }
+        }
+      }, 1_500)
+      inbox!.settleTimer.unref?.()
+    }
+
+    if (kind === "usage_update") {
+      inbox.usage = {
+        ...(typeof update.used === "number" ? { used: update.used } : {}),
+        ...(typeof update.size === "number" ? { size: update.size } : {}),
+        ...(update.cost ? { cost: update.cost } : {}),
+      }
+      inbox.settled = true
+      if (inbox.settleTimer) {
+        clearTimeout(inbox.settleTimer)
+        inbox.settleTimer = undefined
+      }
+      for (const listener of inbox.listeners) {
+        try {
+          listener({ type: "settled", usage: inbox.usage })
+        } catch {
+          // ignore
+        }
+      }
+      if (inbox.events.length > 0) notifyWake()
+      return
+    }
+
+    if (kind === "agent_message_chunk") {
+      const text = textOf(update.content)
+      if (!text) return
+      const msgId = update.messageId ?? undefined
+      const prefix = msgId !== undefined && msgId !== inbox.lastMessageId && inbox.emittedText ? "\n\n" : ""
+      inbox.lastMessageId = msgId
+      inbox.emittedText = true
+      pushEvent({ type: "text", text: `${prefix}${text}` })
+      return
+    }
+
+    if (kind === "agent_thought_chunk") {
+      const text = textOf(update.content)
+      if (!text) return
+      const msgId = update.messageId ?? undefined
+      const prefix =
+        msgId !== undefined && msgId !== inbox.lastThoughtMessageId && inbox.emittedThought ? "\n\n" : ""
+      inbox.lastThoughtMessageId = msgId
+      inbox.emittedThought = true
+      pushEvent({ type: "thought", text: `${prefix}${text}` })
+      return
+    }
+
+    this.#forward(update, pushEvent)
   }
 
   #forward(update: any, onEvent?: (event: PromptEvent) => void): void {
@@ -737,6 +1259,7 @@ export class AgentRuntime {
         thoughtLevelConfigOption(options),
         typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined,
       )
+      this.#captureModeOptions(modeConfigOption(options))
       return
     }
     if (!onEvent) return
@@ -801,6 +1324,8 @@ export class AgentRuntime {
     if (this.#connection === connection) {
       this.#connection = undefined
       this.#sessions.clear()
+      this.#sessionIdToLabel.clear()
+      for (const label of [...this.#unsolicited.keys()]) this.#clearUnsolicited(label)
       this.#status = "failed"
       if (reason !== undefined) this.#lastError = errorMessage(reason)
     }
@@ -815,6 +1340,7 @@ export class AgentRuntime {
       this.#dropConnection(this.#connection)
     } else {
       this.#sessions.clear()
+      this.#sessionIdToLabel.clear()
     }
     this.#status = "starting"
     this.#lastError = undefined
@@ -824,7 +1350,16 @@ export class AgentRuntime {
         args: this.#config.args,
         env: this.#config.env,
         ...(this.#config.cwd ? { cwd: this.#config.cwd } : {}),
-        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.1.0" },
+        ...(this.#config.allowPathsOutsideCwd === false ? { allowPathsOutsideCwd: false } : {}),
+        ...(this.#config.additionalDirectories?.length || this.#skillsDir
+          ? {
+              allowedRoots: [
+                ...(this.#config.additionalDirectories ?? []),
+                ...(this.#skillsDir ? [this.#skillsDir] : []),
+              ],
+            }
+          : {}),
+        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.2.0" },
         onPermission: async (request) => {
           const handler = this.#permissions.get(request.sessionId)
           if (handler) return handler(request)
@@ -843,6 +1378,9 @@ export class AgentRuntime {
           : {}),
         onAvailableCommands: (_sessionId, commands) => {
           this.#captureAvailableCommands(commands)
+        },
+        onSessionUpdate: (sessionId, update) => {
+          this.#handleConnectionSessionUpdate(sessionId, update)
         },
         onLog: (level, message) => this.#log(level, `[${this.name}] ${message}`),
       })
@@ -869,6 +1407,8 @@ export class AgentRuntime {
           this.#connection = undefined
           this.#connecting = undefined
           this.#sessions.clear()
+          this.#sessionIdToLabel.clear()
+          for (const label of [...this.#unsolicited.keys()]) this.#clearUnsolicited(label)
           this.#status = "failed"
           this.#lastError = error.message
         })
@@ -893,16 +1433,20 @@ export class AgentRuntime {
     model?: string,
     thoughtLevel?: string,
     persist = true,
+    mode?: string,
   ): Promise<{ session: SessionState; fresh: boolean }> {
     const existing = this.#sessions.get(label)
     if (existing && existing.cwd === cwd && !forceNew) {
+      existing.lastUsedAt = Date.now()
       await this.#applyModel(connection, existing, model ?? this.#config.model)
       await this.#applyThoughtLevel(connection, existing, thoughtLevel ?? this.#config.thoughtLevel)
+      await this.#applyMode(connection, existing, mode ?? this.#config.mode)
       if (persist) await this.#persistSession(label, existing)
       return { session: existing, fresh: false }
     }
 
     if (existing) {
+      this.#sessionIdToLabel.delete(existing.sessionId)
       void connection.closeSession(existing.sessionId).catch(() => {})
     }
 
@@ -918,8 +1462,12 @@ export class AgentRuntime {
         additionalDirectories,
         model,
         thoughtLevel,
+        mode,
       )
-      if (resumed) return { session: resumed, fresh: false }
+      if (resumed) {
+        await this.#evictIdleSessions(connection, label)
+        return { session: resumed, fresh: false }
+      }
     }
 
     const created = await connection.newSession({
@@ -930,21 +1478,57 @@ export class AgentRuntime {
     const configOptions = asConfigOptions((created as { configOptions?: unknown }).configOptions)
     const option = modelConfigOption(configOptions)
     const thoughtOpt = thoughtLevelConfigOption(configOptions)
+    const modeOpt = modeConfigOption(configOptions)
+    const legacyModes = (created as { modes?: unknown }).modes
     this.#captureModelOptions(option)
     this.#captureThoughtLevelOptions(thoughtOpt, typeof option?.currentValue === "string" ? option.currentValue : undefined)
+    this.#captureModeOptions(modeOpt, legacyModes)
+    const initialMode =
+      typeof modeOpt?.currentValue === "string"
+        ? modeOpt.currentValue
+        : extractLegacyCurrentMode(legacyModes)
     const state: SessionState = {
       sessionId: created.sessionId,
       cwd,
       turns: 0,
       createdAt: new Date().toISOString(),
+      lastUsedAt: Date.now(),
       ...(option && typeof option.currentValue === "string" ? { model: option.currentValue } : {}),
       ...(thoughtOpt && typeof thoughtOpt.currentValue === "string" ? { thoughtLevel: thoughtOpt.currentValue } : {}),
+      ...(initialMode ? { mode: initialMode } : {}),
     }
     this.#sessions.set(label, state)
+    this.#sessionIdToLabel.set(state.sessionId, label)
     await this.#applyModel(connection, state, model ?? this.#config.model)
     await this.#applyThoughtLevel(connection, state, thoughtLevel ?? this.#config.thoughtLevel)
+    await this.#applyMode(connection, state, mode ?? this.#config.mode)
     if (persist) await this.#persistSession(label, state)
+    await this.#evictIdleSessions(connection, label)
     return { session: state, fresh: true }
+  }
+
+  async #evictIdleSessions(connection: AcpConnection, keepLabel: string): Promise<void> {
+    if (this.#maxSessions <= 0 || this.#sessions.size <= this.#maxSessions) return
+    const candidates = [...this.#sessions.entries()]
+      .filter(([label]) => {
+        if (label === keepLabel) return false
+        const active = this.#activeTurns.get(label)
+        if (active && active.size > 0) return false
+        const inbox = this.#unsolicited.get(label)
+        if (inbox && !inbox.settled) return false
+        return true
+      })
+      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt)
+
+    let excess = this.#sessions.size - this.#maxSessions
+    for (const [label, state] of candidates) {
+      if (excess <= 0) break
+      this.#sessions.delete(label)
+      this.#sessionIdToLabel.delete(state.sessionId)
+      this.#clearUnsolicited(label)
+      await connection.closeSession(state.sessionId).catch(() => {})
+      excess--
+    }
   }
 
   async #tryResumeSession(
@@ -955,6 +1539,7 @@ export class AgentRuntime {
     additionalDirectories: string[] | undefined,
     model: string | undefined,
     thoughtLevel: string | undefined,
+    mode: string | undefined,
   ): Promise<SessionState | undefined> {
     const saved = await this.#sessionStore.getSession(this.#sessionKey(label))
     if (!saved || saved.cwd !== cwd) return undefined
@@ -1002,22 +1587,33 @@ export class AgentRuntime {
     const configOptions = asConfigOptions(response?.configOptions)
     const option = modelConfigOption(configOptions)
     const thoughtOpt = thoughtLevelConfigOption(configOptions)
+    const modeOpt = modeConfigOption(configOptions)
+    const legacyModes = (response as { modes?: unknown } | undefined)?.modes
     this.#captureModelOptions(option)
     this.#captureThoughtLevelOptions(thoughtOpt, typeof option?.currentValue === "string" ? option.currentValue : undefined)
+    this.#captureModeOptions(modeOpt, legacyModes)
     const resolvedModel = typeof option?.currentValue === "string" ? option.currentValue : saved.model
     const resolvedThought = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : saved.thoughtLevel
+    const resolvedMode =
+      typeof modeOpt?.currentValue === "string"
+        ? modeOpt.currentValue
+        : extractLegacyCurrentMode(legacyModes) ?? saved.mode
 
     const state: SessionState = {
       sessionId: saved.sessionId,
       cwd,
       turns: saved.turns,
       createdAt: saved.createdAt,
+      lastUsedAt: Date.now(),
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(resolvedThought ? { thoughtLevel: resolvedThought } : {}),
+      ...(resolvedMode ? { mode: resolvedMode } : {}),
     }
     this.#sessions.set(label, state)
+    this.#sessionIdToLabel.set(state.sessionId, label)
     await this.#applyModel(connection, state, model ?? this.#config.model)
     await this.#applyThoughtLevel(connection, state, thoughtLevel ?? this.#config.thoughtLevel)
+    await this.#applyMode(connection, state, mode ?? this.#config.mode)
     await this.#persistSession(label, state)
     this.#log("info", `[${this.name}] resumed session ${state.sessionId} for "${label}" via ${methodUsed}`)
     return state
@@ -1035,6 +1631,7 @@ export class AgentRuntime {
       createdAt: state.createdAt,
       ...(state.model ? { model: state.model } : {}),
       ...(state.thoughtLevel ? { thoughtLevel: state.thoughtLevel } : {}),
+      ...(state.mode ? { mode: state.mode } : {}),
     })
   }
 
@@ -1114,6 +1711,61 @@ export class AgentRuntime {
     session.thoughtLevel = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : thoughtLevel
   }
 
+  #captureModeOptions(option: SessionConfigOption | undefined, legacyModes?: unknown): void {
+    if (option) {
+      this.#modeConfigId = option.id
+      this.#usesLegacyModes = false
+      const options = flattenConfigOptions(option)
+      if (options.length > 0) this.#modeOptions = options
+      if (typeof option.currentValue === "string") this.#currentMode = option.currentValue
+      return
+    }
+    const parsedLegacy = extractLegacyModes(legacyModes)
+    if (!parsedLegacy) return
+    if (!this.#modeConfigId) this.#usesLegacyModes = true
+    if (parsedLegacy.options.length > 0) this.#modeOptions = parsedLegacy.options
+    if (parsedLegacy.currentMode) this.#currentMode = parsedLegacy.currentMode
+  }
+
+  async #applyMode(
+    connection: AcpConnection,
+    session: SessionState,
+    mode: string | undefined,
+  ): Promise<void> {
+    if (!mode || session.mode === mode) return
+    if (this.#modeOptions.length > 0 && !this.#modeOptions.some((option) => option.value === mode)) {
+      const values = this.#modeOptions.map((option) => option.value).join(", ")
+      throw new Error(`Unknown ACP mode "${mode}" for agent "${this.name}". Available: ${values}`)
+    }
+    if (this.#usesLegacyModes && !this.#modeConfigId) {
+      await connection.setSessionMode(session.sessionId, mode)
+      session.mode = mode
+      this.#currentMode = mode
+      return
+    }
+    try {
+      const result = await connection.setSessionConfigOption(
+        session.sessionId,
+        this.#modeConfigId ?? "mode",
+        mode,
+        "select",
+      )
+      const configOptions = asConfigOptions(result.configOptions)
+      const modeOpt = modeConfigOption(configOptions)
+      this.#captureModeOptions(modeOpt)
+      session.mode = typeof modeOpt?.currentValue === "string" ? modeOpt.currentValue : mode
+    } catch (error) {
+      if (error instanceof AcpRpcError && !this.#modeConfigId) {
+        await connection.setSessionMode(session.sessionId, mode)
+        this.#usesLegacyModes = true
+        session.mode = mode
+        this.#currentMode = mode
+        return
+      }
+      throw error
+    }
+  }
+
   #systemPrompt(connection: AcpConnection): { mode: "append"; content: ContentBlock[] } | undefined {
     const text = this.#config.systemPrompt
     if (!text) return undefined
@@ -1175,6 +1827,10 @@ export class AgentRuntime {
       currentThoughtLevel: this.#currentThoughtLevel,
       thoughtLevels: this.#thoughtLevelOptions,
       thoughtLevelsByModel,
+      ...(this.#modeConfigId ? { modeConfigId: this.#modeConfigId } : {}),
+      ...(this.#currentMode ? { currentMode: this.#currentMode } : {}),
+      ...(this.#modeOptions.length > 0 ? { modes: this.#modeOptions } : {}),
+      ...(this.#usesLegacyModes ? { usesLegacyModes: true } : {}),
       ...(this.#availableCommands.length > 0 ? { availableCommands: this.#availableCommands } : {}),
     }
   }
@@ -1190,6 +1846,10 @@ export class AgentRuntime {
     for (const [model, levels] of Object.entries(cached.thoughtLevelsByModel)) {
       this.#thoughtLevelsByModel.set(model, levels.map((item) => ({ ...item })))
     }
+    this.#modeConfigId = cached.modeConfigId
+    this.#currentMode = cached.currentMode
+    this.#modeOptions = (cached.modes ?? []).map((item) => ({ ...item }))
+    this.#usesLegacyModes = cached.usesLegacyModes === true
     if (Array.isArray(cached.availableCommands) && cached.availableCommands.length > 0) {
       this.#captureAvailableCommands(cached.availableCommands)
     }
@@ -1205,6 +1865,10 @@ interface CachedModelDiscovery {
   currentThoughtLevel?: string
   thoughtLevels: ModelOption[]
   thoughtLevelsByModel: Record<string, ModelOption[]>
+  modeConfigId?: string
+  currentMode?: string
+  modes?: ModelOption[]
+  usesLegacyModes?: boolean
   availableCommands?: AvailableCommand[]
 }
 
@@ -1246,18 +1910,46 @@ async function buildPrompt(
   text: string,
   files: string[] | undefined,
   images: PromptImage[] | undefined,
+  audio: PromptAudio[] | undefined,
+  documents: PromptDocument[] | undefined,
   cwd: string,
   init: InitializeResult | undefined,
 ): Promise<ContentBlock[]> {
   const blocks: ContentBlock[] = [{ type: "text", text }]
   const embedded = init?.agentCapabilities?.promptCapabilities?.embeddedContext === true
   const imageSupported = init?.agentCapabilities?.promptCapabilities?.image === true
+  const audioSupported = init?.agentCapabilities?.promptCapabilities?.audio === true
 
   for (const image of images ?? []) {
     if (imageSupported) {
       blocks.push({ type: "image", data: image.data, mimeType: image.mimeType })
     } else {
       blocks.push({ type: "text", text: `[attached image: ${image.mimeType}]` })
+    }
+  }
+
+  for (const clip of audio ?? []) {
+    if (audioSupported) {
+      blocks.push({ type: "audio", data: clip.data, mimeType: clip.mimeType })
+    } else {
+      blocks.push({ type: "text", text: `[attached audio: ${clip.mimeType}]` })
+    }
+  }
+
+  for (const doc of documents ?? []) {
+    if (embedded && typeof doc.text === "string" && doc.text.length <= 512_000) {
+      blocks.push({
+        type: "resource",
+        resource: {
+          uri: doc.uri ?? `attachment://${encodeURIComponent(doc.name)}`,
+          mimeType: doc.mimeType,
+          text: doc.text,
+        },
+      })
+    } else if (doc.uri) {
+      blocks.push({ type: "resource_link", uri: doc.uri, name: doc.name, mimeType: doc.mimeType })
+    } else {
+      blocks.push({ type: "text", text: `[attached file: ${doc.name} (${doc.mimeType})]` })
     }
   }
 
@@ -1349,6 +2041,35 @@ function supportsAdditionalDirectories(init: InitializeResult | undefined): bool
 
 function asConfigOptions(value: unknown): SessionConfigOption[] | undefined {
   return Array.isArray(value) ? (value as SessionConfigOption[]) : undefined
+}
+
+function extractLegacyCurrentMode(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const current = (value as { currentModeId?: unknown }).currentModeId
+  return typeof current === "string" && current.trim() ? current.trim() : undefined
+}
+
+function extractLegacyModes(value: unknown): { currentMode?: string; options: ModelOption[] } | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const record = value as { currentModeId?: unknown; availableModes?: unknown }
+  const currentMode = extractLegacyCurrentMode(record)
+  const options: ModelOption[] = []
+  if (Array.isArray(record.availableModes)) {
+    for (const entry of record.availableModes) {
+      if (!entry || typeof entry !== "object") continue
+      const item = entry as { id?: unknown; name?: unknown; description?: unknown }
+      if (typeof item.id !== "string" || !item.id.trim()) continue
+      options.push({
+        value: item.id.trim(),
+        name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.id.trim(),
+        ...(typeof item.description === "string" && item.description.trim()
+          ? { description: item.description.trim() }
+          : {}),
+      })
+    }
+  }
+  if (!currentMode && options.length === 0) return undefined
+  return { ...(currentMode ? { currentMode } : {}), options }
 }
 
 function isRecoverableConnectionError(error: unknown): boolean {

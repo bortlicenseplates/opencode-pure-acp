@@ -10,6 +10,7 @@ export interface PersistedSession {
   updatedAt: number
   model?: string
   thoughtLevel?: string
+  mode?: string
 }
 
 export interface PersistedConversation {
