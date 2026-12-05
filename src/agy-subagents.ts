@@ -354,9 +354,9 @@ class AgyParentTracker {
             for (const child of spawned) {
               if (!this.#seenChildIds.has(child.conversationId)) {
                 this.#seenChildIds.add(child.conversationId)
-                // Skip pre-existing subagents from earlier turns on a resumed session
-                // unless we already have an active launch waiting for them.
-                if (isHistorical && !this.#pendingLaunches.some((item) => !item.matched)) {
+                // Always skip pre-existing subagents created well before this tracker started
+                // (e.g. from earlier turns on a resumed/reloaded session).
+                if (isHistorical) {
                   continue
                 }
                 this.#unattachedChildren.set(child.conversationId, {
@@ -691,9 +691,13 @@ class AgyChildTailer {
       }
 
       // If parent already received the subagent's report and no tools remain in-progress, settle shortly.
+      // Never reset an already-armed settle timer on a no-progress poll, or polling faster than
+      // the settle delay would starve the timer indefinitely.
       if (this.#turnActive && this.#parentSawReply && !sawProgress && !this.#hasRunningSteps(rows)) {
         this.#emitFinalSendMessageReportIfNeeded()
-        this.#scheduleSettle("end_turn", Math.max(this.#settleMs, 600))
+        if (!this.#settleTimer) {
+          this.#scheduleSettle("end_turn", Math.max(this.#settleMs, 600))
+        }
       }
     } catch (error) {
       this.#log("warn", `agy child transcript scan failed for ${this.#conversationId}: ${errorMessage(error)}`)

@@ -1512,7 +1512,7 @@ export class AgentRuntime {
               ],
             }
           : {}),
-        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.3.0" },
+        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.3.1" },
         onPermission: async (request) => {
           const handler = this.#permissions.get(request.sessionId)
           if (handler) return handler(request)

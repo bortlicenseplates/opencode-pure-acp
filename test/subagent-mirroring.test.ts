@@ -498,6 +498,42 @@ describe("Native OpenCode subagent mirroring (zero MCP)", () => {
       )
       await writeJsonl(childAFullLog, childAFullRows)
       await writeJsonl(childALog, childAFinalRows)
+      // Also append a parent SYSTEM_MESSAGE reply from childA to ensure #parentSawReply
+      // never starves the settle timer even when pollIntervalMs (25ms) < 600ms.
+      await writeJsonl(parentLog, [
+        {
+          step_index: 0,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2024-01-01T00:00:00Z",
+          content: `Created the following subagent:\n{\n  "conversationId": "${historicalId}",\n  "logAbsoluteUri": "file://${agyTranscriptPath(brainRoot, historicalId)}"\n}`,
+        },
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: new Date().toISOString(),
+          content: `Created the following subagent:\n{\n  "conversationId": "${childBId}",\n  "logAbsoluteUri": "file://${childBLog}"\n}`,
+        },
+        {
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: new Date().toISOString(),
+          content: `Created the following subagent:\n{\n  "conversationId": "${childAId}",\n  "logAbsoluteUri": "file://${childALog}"\n}`,
+        },
+        {
+          step_index: 3,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: new Date().toISOString(),
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T20:48:03Z sender=${childAId} priority=MESSAGE_PRIORITY_HIGH content=${fullCoreReport}\n</SYSTEM_MESSAGE>`,
+        },
+      ])
 
       const coreChild = mock.children.find((c) => c.title === "Core Engine Engineer")!
       const uxChild = mock.children.find((c) => c.title === "UX Engineer")!
