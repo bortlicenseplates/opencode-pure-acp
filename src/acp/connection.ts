@@ -364,6 +364,11 @@ export class AcpConnection {
 
     const collect = this.onSessionUpdate(sessionId, (update) => {
       idleControl?.touch()
+      const meta = (update as { _meta?: Record<string, unknown> })._meta
+      if (meta && typeof meta === "object" && meta["opencode/child-session"]) {
+        // Child-session updates belong to the child transcript, not the parent's final text/tool summary.
+        return
+      }
       switch (update.sessionUpdate) {
         case "agent_message_chunk": {
           const chunk = contentToText(update.content)

@@ -61,6 +61,8 @@ export interface AcpConfig {
   elicitation?: boolean
   /** Automatically wake idle OpenCode sessions when an ACP agent pushes unsolicited background updates (default true). */
   unsolicitedWake?: boolean
+  /** Mirror ACP subagents into native OpenCode child sessions so `Down`/`Up` navigation works without MCP (default true). */
+  mirrorSubagents?: boolean
   /** Max live idle ACP sessions kept open per agent before LRU eviction via `session/close` (default 20, 0 disables). */
   maxSessions?: number
   /** Max character budget for fallback history replay when creating a fresh ACP session (default 48000, 0 disables). */
@@ -103,6 +105,7 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
   const commands = booleanValue(options?.commands ?? file.commands, true)
   const elicitation = booleanValue(options?.elicitation ?? file.elicitation, true)
   const unsolicitedWake = booleanValue(options?.unsolicitedWake ?? file.unsolicitedWake, true)
+  const mirrorSubagents = booleanValue(options?.mirrorSubagents ?? file.mirrorSubagents, true)
   const maxSessions = timeoutValue(options?.maxSessions ?? file.maxSessions, DEFAULT_MAX_SESSIONS)
   const maxReplayChars = timeoutValue(options?.maxReplayChars ?? file.maxReplayChars, DEFAULT_MAX_REPLAY_CHARS)
 
@@ -145,6 +148,7 @@ export function loadConfig(options: Readonly<Record<string, any>> | undefined): 
     commands,
     elicitation,
     unsolicitedWake,
+    mirrorSubagents,
     maxSessions,
     maxReplayChars,
     provider,

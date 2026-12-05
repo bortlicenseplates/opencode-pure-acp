@@ -13,7 +13,16 @@ import type {
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import type { AgentRegistry, AgentRuntime, PromptAudio, PromptDocument, PromptEvent, PromptImage } from "./agents"
+import type {
+  AgentRegistry,
+  AgentRuntime,
+  ChildSessionRef,
+  PromptAudio,
+  PromptDocument,
+  PromptEvent,
+  PromptImage,
+} from "./agents"
+import type { AgySubagentWatcher } from "./agy-subagents"
 import {
   AcpAbortError,
   AcpRpcError,
@@ -25,6 +34,14 @@ import {
   type PlanEntry,
 } from "./acp/protocol"
 import { isUserInputPermissionRequest } from "./elicitation"
+import {
+  extractSubagentDescriptors,
+  isMirroredChildCompletionMessage,
+  type MirrorTurnChannel,
+  type MirrorTurnItem,
+  type MirroredSubagent,
+  type SubagentMirrorHub,
+} from "./subagents"
 
 export const ACP_UNSOLICITED_WAKE_TEXT = "[ACP background update]"
 
@@ -49,6 +66,10 @@ export interface AcpProviderSdkOptions {
   onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
   /** Optional handler routing permission-based user questions (e.g. `interaction_*`) to OpenCode's question UI. */
   onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>
+  /** Optional hub creating and streaming native OpenCode child sessions for ACP subagents. */
+  subagentHub?: SubagentMirrorHub
+  /** Optional Antigravity (`agy`) transcript watcher for live subagent streaming. */
+  agyWatcher?: AgySubagentWatcher
 }
 
 export interface AcpProviderSdk {
@@ -147,6 +168,8 @@ export function createAcpProviderSdk(registry: AgentRegistry, options: AcpProvid
       conversations,
       options.onElicitation,
       options.onPermissionQuestion,
+      options.subagentHub,
+      options.agyWatcher,
     )
   return {
     languageModel: makeModel,
@@ -165,6 +188,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
   readonly #conversations: Map<string, ConversationState>
   readonly #onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>
   readonly #onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>
+  readonly #subagentHub?: SubagentMirrorHub
+  readonly #agyWatcher?: AgySubagentWatcher
 
   constructor(
     modelId: string,
@@ -173,6 +198,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
     conversations: Map<string, ConversationState>,
     onElicitation?: (input: ProviderElicitationInput) => Promise<ElicitationResponse>,
     onPermissionQuestion?: (input: ProviderPermissionQuestionInput) => Promise<PermissionOutcome>,
+    subagentHub?: SubagentMirrorHub,
+    agyWatcher?: AgySubagentWatcher,
   ) {
     this.modelId = modelId
     this.#registry = registry
@@ -180,11 +207,22 @@ export class AcpLanguageModel implements LanguageModelV3 {
     this.#conversations = conversations
     this.#onElicitation = onElicitation
     this.#onPermissionQuestion = onPermissionQuestion
+    this.#subagentHub = subagentHub
+    this.#agyWatcher = agyWatcher
   }
 
   async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
     const completionId = makeCompletionId()
     const timestamp = new Date()
+    const headerSessionId = getHeader(options.headers, "x-acp-session")
+    const requestKind = getHeader(options.headers, "x-acp-kind") || "primary"
+    const isMirrorChild =
+      getHeader(options.headers, "x-acp-mirror-child") === "1" ||
+      Boolean(this.#subagentHub?.isMirroredChildSession(headerSessionId))
+    if (isMirrorChild) {
+      return this.#generateMirrorChild(options, completionId, timestamp, headerSessionId, requestKind !== "primary")
+    }
+
     const registry = resolveLiveRegistry(this.#registry, this.#cwd)
     if (!registry) {
       const notice = "[ACP session interrupted: plugin was reloaded or disposed]"
@@ -199,6 +237,21 @@ export class AcpLanguageModel implements LanguageModelV3 {
 
     let activeRegistry = registry
     let resolved = await this.#resolveTurn(activeRegistry, options)
+    if (!resolved.isAuxiliary && resolved.isMirroredSubagentWake) {
+      const nextConversation = {
+        count: options.prompt.length,
+        prefix: resolved.prefix,
+      }
+      this.#conversations.set(resolved.conversationKey, nextConversation)
+      await activeRegistry.sessionStore.setConversation(resolved.conversationKey, nextConversation)
+      return {
+        content: [],
+        finishReason: { unified: "stop", raw: "subagent_mirror_complete" },
+        usage: estimateUsage("", ""),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    }
     const tools = new Map<string, TrackedTool>()
     const plans = new Map<string, Extract<PromptEvent, { type: "plan" }>>()
     const content: LanguageModelV3Content[] = []
@@ -350,6 +403,14 @@ export class AcpLanguageModel implements LanguageModelV3 {
     const timestamp = new Date()
     const modelId = this.modelId
     const conversations = this.#conversations
+    const headerSessionId = getHeader(options.headers, "x-acp-session")
+    const requestKind = getHeader(options.headers, "x-acp-kind") || "primary"
+    const isMirrorChild =
+      getHeader(options.headers, "x-acp-mirror-child") === "1" ||
+      Boolean(this.#subagentHub?.isMirroredChildSession(headerSessionId))
+    if (isMirrorChild) {
+      return this.#streamMirrorChild(options, completionId, timestamp, headerSessionId, requestKind !== "primary")
+    }
 
     const registry = resolveLiveRegistry(this.#registry, this.#cwd)
     if (!registry) {
@@ -376,6 +437,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
     const resolveForRegistry = (nextRegistry: AgentRegistry) => this.#resolveTurn(nextRegistry, options)
     const preferredRegistry = this.#registry
     const modelCwd = this.#cwd
+    const subagentHub = this.#subagentHub
+    const agyWatcher = this.#agyWatcher
 
     const controller = new AbortController()
     const onClientAbort = () => controller.abort()
@@ -503,9 +566,166 @@ export class AcpLanguageModel implements LanguageModelV3 {
         void (async () => {
           let activeRegistry = registry
           let activeResolved = resolved
+          let parentWatcherStarted = false
+          const childEventQueues = new Map<string, Promise<void>>()
+          const activeRemoteChildren = new Set<string>()
+          const mirroredToolSubagents = new Map<
+            string,
+            {
+              entriesPromise: Promise<MirroredSubagent[]>
+              resolvedChildIds: string[]
+              isAgyAsync: boolean
+              settled: boolean
+            }
+          >()
+
+          const ensureParentAgyWatcher = () => {
+            if (parentWatcherStarted || !agyWatcher || activeResolved.isAuxiliary || !activeResolved.headerSessionId) {
+              return
+            }
+            const acpSid = activeResolved.runtime.sessionIdFor?.(activeResolved.sessionLabel)
+            if (!acpSid) return
+            parentWatcherStarted = true
+            agyWatcher.watchParent({
+              parentSessionID: activeResolved.headerSessionId,
+              parentAcpSessionId: acpSid,
+              agentName: activeResolved.runtime.name,
+              agentArgs: activeResolved.runtime.args,
+            })
+          }
+
+          const enqueueRemoteChild = (remoteId: string, work: () => Promise<void>) => {
+            const prev = childEventQueues.get(remoteId) ?? Promise.resolve()
+            const next = prev.then(work, work).catch(() => {})
+            childEventQueues.set(remoteId, next)
+          }
+
+          const mirrorRemoteChildEvent = (childRef: ChildSessionRef, event: PromptEvent) => {
+            if (!subagentHub || activeResolved.isAuxiliary || !activeResolved.headerSessionId) return false
+            const parentSessionID = activeResolved.headerSessionId
+            const agentName = activeResolved.runtime.name
+            activeRemoteChildren.add(childRef.id)
+            enqueueRemoteChild(childRef.id, async () => {
+              const nestedParent = childRef.parentId ? subagentHub.getByRemoteSessionId(childRef.parentId) : undefined
+              const subagent = await subagentHub.ensureSubagent({
+                parentSessionID,
+                agentName,
+                descriptor: {
+                  key: `remote:${childRef.id}`,
+                  title: childRef.title || `Subagent ${childRef.id.slice(0, 8)}`,
+                  prompt: childRef.description || childRef.title || "Delegated ACP subagent task",
+                  remoteSessionId: childRef.id,
+                  ...(nestedParent ? { parentSessionID: nestedParent.childSessionID } : {}),
+                },
+              })
+              if (!subagent) return
+              if (event.type === "subagent_state") {
+                if (event.status === "idle" || event.status === "error" || event.status === "cancelled") {
+                  subagentHub.finishTurn(subagent, {
+                    stopReason: event.stopReason ?? event.status,
+                    ...(event.status === "error" ? { error: "Subagent failed" } : {}),
+                  })
+                  activeRemoteChildren.delete(childRef.id)
+                }
+                return
+              }
+              const stripped = stripChildEventMetadata(event, childRef.title)
+              subagentHub.pushEvent(subagent, stripped)
+            })
+            return true
+          }
+
+          const mirrorToolSubagent = (tracked: TrackedTool, status: string, isTerminal: boolean) => {
+            if (!subagentHub || activeResolved.isAuxiliary || !activeResolved.headerSessionId) return
+            const parentSessionID = activeResolved.headerSessionId
+            const agentName = activeResolved.runtime.name
+            const rawInput = isRecord(tracked.rawInput) ? tracked.rawInput : undefined
+
+            let entry = mirroredToolSubagents.get(tracked.id)
+            if (!entry) {
+              const descriptors = extractSubagentDescriptors(tracked.id, tracked.title, tracked.kind, rawInput)
+              if (!descriptors || descriptors.length === 0) return
+              const acpSid = activeResolved.runtime.sessionIdFor?.(activeResolved.sessionLabel)
+              const agentInfoName = activeResolved.runtime.summary?.().agentInfo?.name
+              const isAgyAsync = Boolean(
+                agyWatcher &&
+                  acpSid &&
+                  agyWatcher.canWatchParent(acpSid, activeResolved.runtime.args, agentInfoName) &&
+                  isAsyncSubagentLaunch(tracked.title, rawInput),
+              )
+              const resolvedChildIds: string[] = []
+              const entriesPromise = (async () => {
+                const created: MirroredSubagent[] = []
+                for (const descriptor of descriptors) {
+                  const sub = await subagentHub.ensureSubagent({
+                    parentSessionID,
+                    agentName,
+                    descriptor,
+                  })
+                  if (sub) {
+                    created.push(sub)
+                    resolvedChildIds.push(sub.childSessionID)
+                    if (isAgyAsync && agyWatcher && acpSid) {
+                      agyWatcher.trackLaunch({
+                        parentSessionID,
+                        parentAcpSessionId: acpSid,
+                        agentName,
+                        agentArgs: activeResolved.runtime.args,
+                        subagent: sub,
+                      })
+                    }
+                  }
+                }
+                return created
+              })()
+              entry = { entriesPromise, resolvedChildIds, isAgyAsync, settled: false }
+              mirroredToolSubagents.set(tracked.id, entry)
+            }
+
+            // Link ACP v2 session reference content blocks if present.
+            const linkedSessionId = extractSessionRefFromContent(tracked.content)
+            if (linkedSessionId) {
+              void entry.entriesPromise.then((subs) => {
+                if (subs[0]) subagentHub.bindRemoteSessionId(subs[0], linkedSessionId)
+              })
+            }
+
+            if (isTerminal && !entry.settled) {
+              // For async agy subagents, a successful `invoke_subagent` tool completion only means
+              // the subagent was launched — keep the child mirror open while `agyWatcher` tails it!
+              if (entry.isAgyAsync && !ERROR_TOOL_STATUSES.has(status)) {
+                return
+              }
+              entry.settled = true
+              const resultText = formatToolResultAsText(tracked, status, activeResolved.runtime)
+              void entry.entriesPromise.then((subs) => {
+                for (const sub of subs) {
+                  // Do not close if a remote ACP stream or agy watcher already bound & drives this child.
+                  if (sub.remoteSessionId && activeRemoteChildren.has(sub.remoteSessionId)) continue
+                  if (resultText) {
+                    subagentHub.pushEvent(sub, { type: "text", text: resultText })
+                  }
+                  subagentHub.finishTurn(sub, {
+                    stopReason: ERROR_TOOL_STATUSES.has(status) ? status : "end_turn",
+                    ...(ERROR_TOOL_STATUSES.has(status) ? { error: resultText || status } : {}),
+                  })
+                }
+              })
+            }
+          }
 
           const handlePromptEvent = (event: PromptEvent) => {
             if (closed) return
+            ensureParentAgyWatcher()
+
+            if (event.type === "subagent_state") {
+              mirrorRemoteChildEvent(event.childSession, event)
+              return
+            }
+            if ("childSession" in event && event.childSession) {
+              if (mirrorRemoteChildEvent(event.childSession, event)) return
+            }
+
             if (event.type === "text" && event.text) {
               emitText(event.text)
             } else if (event.type === "thought" && event.text) {
@@ -545,7 +765,21 @@ export class AcpLanguageModel implements LanguageModelV3 {
                 emitToolCallIfNeeded(tracked)
               }
 
+              if (hasMetadata || isTerminal) {
+                mirrorToolSubagent(tracked, status, isTerminal)
+              }
+
               if (isTerminal) {
+                const mirrored = mirroredToolSubagents.get(tracked.id)
+                if (
+                  mirrored &&
+                  mirrored.resolvedChildIds.length > 0 &&
+                  tracked.content === undefined &&
+                  tracked.rawOutput === undefined &&
+                  !ERROR_TOOL_STATUSES.has(status)
+                ) {
+                  tracked.rawOutput = `Subagent session: ${mirrored.resolvedChildIds.join(", ")} (press Down to inspect)`
+                }
                 emitToolResult(tracked, status, activeResolved.runtime)
               }
             }
@@ -582,6 +816,40 @@ export class AcpLanguageModel implements LanguageModelV3 {
             })
 
           try {
+            // If OpenCode woke the parent solely because one of our mirrored ACP
+            // child sessions finished, avoid sending a redundant prompt back to
+            // the ACP agent (which already handles subagent completion internally).
+            if (!activeResolved.isAuxiliary && activeResolved.isMirroredSubagentWake) {
+              if (
+                typeof activeResolved.runtime.hasUnsolicited === "function" &&
+                activeResolved.runtime.hasUnsolicited(activeResolved.sessionLabel)
+              ) {
+                await activeResolved.runtime.streamUnsolicited(
+                  activeResolved.sessionLabel,
+                  handlePromptEvent,
+                  { signal: controller.signal },
+                )
+              }
+              const nextConversation = {
+                count: options.prompt.length,
+                prefix: activeResolved.prefix,
+              }
+              conversations.set(activeResolved.conversationKey, nextConversation)
+              await activeRegistry.sessionStore.setConversation(activeResolved.conversationKey, nextConversation)
+
+              for (const tracked of tools.values()) {
+                if (!tracked.finished) {
+                  emitToolResult(tracked, "completed", activeResolved.runtime)
+                }
+              }
+              closeContentBlocks()
+              emitFinish(
+                { unified: "stop", raw: "subagent_mirror_complete" },
+                estimateUsage("", streamedText, streamedThought),
+              )
+              return
+            }
+
             // If woken by our synthetic background-update marker, stream the
             // buffered/live unsolicited ACP updates directly without sending a
             // redundant prompt to the ACP server.
@@ -661,6 +929,36 @@ export class AcpLanguageModel implements LanguageModelV3 {
               if (!tracked.finished) {
                 const finalCall = outcome.toolCalls.find((call) => call.id === tracked.id)
                 emitToolResult(tracked, (finalCall?.status ?? "completed").toLowerCase(), activeResolved.runtime)
+              }
+            }
+
+            // Settle synchronous remote child streams (e.g. `opencode acp` stops sending
+            // child-session updates once the parent prompt turn completes).
+            if (subagentHub && activeRemoteChildren.size > 0) {
+              for (const remoteId of [...activeRemoteChildren]) {
+                enqueueRemoteChild(remoteId, async () => {
+                  const sub = subagentHub.getByRemoteSessionId(remoteId)
+                  if (sub) subagentHub.finishTurn(sub, { stopReason: outcome.stopReason })
+                })
+              }
+              activeRemoteChildren.clear()
+            }
+
+            // Settle synchronous tool-backed subagents that never sent a terminal tool_call_update.
+            if (subagentHub && mirroredToolSubagents.size > 0) {
+              for (const [toolId, entry] of mirroredToolSubagents.entries()) {
+                if (entry.settled || entry.isAgyAsync) continue
+                entry.settled = true
+                const tracked = tools.get(toolId)
+                const finalCall = outcome.toolCalls.find((call) => call.id === toolId)
+                const status = (finalCall?.status ?? "completed").toLowerCase()
+                const resultText = tracked ? formatToolResultAsText(tracked, status, activeResolved.runtime) : ""
+                void entry.entriesPromise.then((subs) => {
+                  for (const sub of subs) {
+                    if (resultText) subagentHub.pushEvent(sub, { type: "text", text: resultText })
+                    subagentHub.finishTurn(sub, { stopReason: status })
+                  }
+                })
               }
             }
 
@@ -798,16 +1096,33 @@ export class AcpLanguageModel implements LanguageModelV3 {
       messages.length > previous.count
     const newSession = !canContinue
     const pending = canContinue && previous ? stripLeadingAssistant(messages.slice(previous.count)) : messages
-    const turnMessages = pending.length > 0 ? pending : messages.slice(-1)
+    const rawTurnMessages = pending.length > 0 ? pending : messages.slice(-1)
+    const mirrorWakeHeader = !isAuxiliary && getHeader(options.headers, "x-acp-mirror-wake") === "1"
+    const isMirrorNotice = (msg: LanguageModelV3Message) =>
+      msg.role === "user" &&
+      Boolean(this.#subagentHub) &&
+      isMirroredChildCompletionMessage(
+        { text: messageText(msg) },
+        (id) => Boolean(this.#subagentHub?.isMirroredChildSession(id)),
+      )
+    const hadMirrorNotice = !isAuxiliary && rawTurnMessages.some(isMirrorNotice)
+    const filteredTurnMessages = !isAuxiliary ? rawTurnMessages.filter((msg) => !isMirrorNotice(msg)) : rawTurnMessages
+    const isMirroredSubagentWake =
+      !isAuxiliary && (mirrorWakeHeader || (hadMirrorNotice && filteredTurnMessages.length === 0))
+    const turnMessages = filteredTurnMessages.length > 0 ? filteredTurnMessages : rawTurnMessages
+
     const lastUserMessage = [...messages].reverse().find((msg) => msg.role === "user")
     const isUnsolicitedWake =
       !isAuxiliary &&
+      !isMirroredSubagentWake &&
       lastUserMessage !== undefined &&
       messageText(lastUserMessage).trim() === ACP_UNSOLICITED_WAKE_TEXT
 
-    const { images, audio, documents } = await extractAttachments(turnMessages)
-    const prompt = composePrompt(turnMessages, canContinue ? 0 : maxReplayChars)
-    if (!prompt.trim() && images.length === 0 && audio.length === 0 && documents.length === 0) {
+    const { images, audio, documents } = isMirroredSubagentWake
+      ? { images: [], audio: [], documents: [] }
+      : await extractAttachments(turnMessages)
+    const prompt = isMirroredSubagentWake ? "" : composePrompt(turnMessages, canContinue ? 0 : maxReplayChars)
+    if (!isMirroredSubagentWake && !prompt.trim() && images.length === 0 && audio.length === 0 && documents.length === 0) {
       throw new Error("Empty prompt")
     }
 
@@ -860,6 +1175,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
       acpMode: isAuxiliary ? undefined : acpMode,
       steer: !isAuxiliary && steer,
       isUnsolicitedWake,
+      isMirroredSubagentWake,
+      headerSessionId,
       acpCwd,
       sessionLabel,
       conversationKey,
@@ -878,6 +1195,352 @@ export class AcpLanguageModel implements LanguageModelV3 {
       elicitation,
       effectiveThoughtLevel,
     }
+  }
+
+  async #generateMirrorChild(
+    options: LanguageModelV3CallOptions,
+    completionId: string,
+    timestamp: Date,
+    childSessionID: string | undefined,
+    isAuxiliary: boolean,
+  ): Promise<LanguageModelV3GenerateResult> {
+    const subagent = this.#subagentHub?.getByChildSessionID(childSessionID)
+    if (isAuxiliary) {
+      const title = subagent?.title || "Subagent"
+      return {
+        content: [{ type: "text", text: title }],
+        finishReason: { unified: "stop", raw: "mirror_title" },
+        usage: estimateUsage("", title),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    }
+    const channel = childSessionID ? this.#subagentHub?.consumeTurn(childSessionID) : undefined
+    if (!channel) {
+      const notice =
+        "[ACP subagent mirror: this is a read-only view of an external ACP subagent. Send follow-ups from the parent session.]"
+      return {
+        content: [{ type: "text", text: notice }],
+        finishReason: { unified: "stop", raw: "mirror_readonly" },
+        usage: estimateUsage("", notice),
+        warnings: [],
+        response: { id: completionId, timestamp, modelId: this.modelId },
+      }
+    }
+
+    const content: LanguageModelV3Content[] = []
+    const tools = new Map<string, TrackedTool>()
+    let text = ""
+    let thought = ""
+    let stopReason = "end_turn"
+
+    await new Promise<void>((resolveWait) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        options.abortSignal?.removeEventListener("abort", onAbort)
+        unsub()
+        resolveWait()
+      }
+      const onAbort = () => {
+        stopReason = "cancelled"
+        done()
+      }
+      const unsub = channel.subscribe((item: MirrorTurnItem) => {
+        if (item.type === "done") {
+          stopReason = item.stopReason ?? "end_turn"
+          if (item.error && !text.trim()) text = `[Subagent error: ${item.error}]`
+          done()
+          return
+        }
+        if (item.type === "text" && item.text) text += item.text
+        else if (item.type === "thought" && item.text) thought += item.text
+        else if (item.type === "tool") updateTrackedTool(tools, item)
+      })
+      if (options.abortSignal?.aborted) onAbort()
+      else options.abortSignal?.addEventListener("abort", onAbort, { once: true })
+    })
+
+    if (thought) content.push({ type: "reasoning", text: thought })
+    for (const tracked of tools.values()) {
+      content.push({
+        type: "tool-call",
+        toolCallId: tracked.id,
+        toolName: tracked.toolName,
+        input: tracked.inputJson,
+        providerExecuted: true,
+        dynamic: true,
+      })
+      content.push({
+        type: "tool-result",
+        toolCallId: tracked.id,
+        toolName: tracked.toolName,
+        result: formatToolResult(tracked, "completed"),
+        dynamic: true,
+      })
+    }
+    if (text) content.push({ type: "text", text })
+
+    return {
+      content,
+      finishReason: mapFinishReason(stopReason),
+      usage: estimateUsage(channel.promptText, text, thought),
+      warnings: [],
+      response: { id: completionId, timestamp, modelId: this.modelId },
+    }
+  }
+
+  async #streamMirrorChild(
+    options: LanguageModelV3CallOptions,
+    completionId: string,
+    timestamp: Date,
+    childSessionID: string | undefined,
+    isAuxiliary: boolean,
+  ): Promise<LanguageModelV3StreamResult> {
+    const modelId = this.modelId
+    const subagent = this.#subagentHub?.getByChildSessionID(childSessionID)
+    if (isAuxiliary) {
+      const title = subagent?.title || "Subagent"
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        start(streamController) {
+          streamController.enqueue({ type: "stream-start", warnings: [] })
+          streamController.enqueue({ type: "response-metadata", id: completionId, timestamp, modelId })
+          streamController.enqueue({ type: "text-start", id: "text-1" })
+          streamController.enqueue({ type: "text-delta", id: "text-1", delta: title })
+          streamController.enqueue({ type: "text-end", id: "text-1" })
+          streamController.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "mirror_title" },
+            usage: estimateUsage("", title),
+          })
+          streamController.close()
+        },
+      })
+      return { stream }
+    }
+
+    const channel = childSessionID ? this.#subagentHub?.consumeTurn(childSessionID) : undefined
+    if (!channel) {
+      const notice =
+        "[ACP subagent mirror: this is a read-only view of an external ACP subagent. Send follow-ups from the parent session.]"
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        start(streamController) {
+          streamController.enqueue({ type: "stream-start", warnings: [] })
+          streamController.enqueue({ type: "response-metadata", id: completionId, timestamp, modelId })
+          streamController.enqueue({ type: "text-start", id: "text-1" })
+          streamController.enqueue({ type: "text-delta", id: "text-1", delta: notice })
+          streamController.enqueue({ type: "text-end", id: "text-1" })
+          streamController.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "mirror_readonly" },
+            usage: estimateUsage("", notice),
+          })
+          streamController.close()
+        },
+      })
+      return { stream }
+    }
+
+    let closed = false
+    let unsub: (() => void) | undefined
+    const onAbort = () => {
+      if (closed) return
+      finishStream("cancelled")
+    }
+
+    let finishStream!: (stopReason?: string, error?: string) => void
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start(streamController) {
+        const emit = (part: LanguageModelV3StreamPart) => {
+          if (closed) return
+          try {
+            streamController.enqueue(part)
+          } catch {
+            closed = true
+          }
+        }
+
+        let partSeq = 0
+        let activeTextId: string | undefined
+        let activeReasoningId: string | undefined
+        let streamedText = ""
+        let streamedThought = ""
+        let planSeq = 0
+        const tools = new Map<string, TrackedTool>()
+
+        const closeText = () => {
+          if (!activeTextId) return
+          emit({ type: "text-end", id: activeTextId })
+          activeTextId = undefined
+        }
+
+        const closeReasoning = () => {
+          if (!activeReasoningId) return
+          emit({ type: "reasoning-end", id: activeReasoningId })
+          activeReasoningId = undefined
+        }
+
+        const closeContentBlocks = () => {
+          closeReasoning()
+          closeText()
+        }
+
+        const emitText = (delta: string) => {
+          if (!delta) return
+          closeReasoning()
+          if (!activeTextId) {
+            activeTextId = `text-${++partSeq}`
+            emit({ type: "text-start", id: activeTextId })
+          }
+          streamedText += delta
+          emit({ type: "text-delta", id: activeTextId, delta })
+        }
+
+        const emitReasoning = (delta: string) => {
+          if (!delta) return
+          closeText()
+          if (!activeReasoningId) {
+            activeReasoningId = `reasoning-${++partSeq}`
+            emit({ type: "reasoning-start", id: activeReasoningId })
+          }
+          streamedThought += delta
+          emit({ type: "reasoning-delta", id: activeReasoningId, delta })
+        }
+
+        const emitToolCallIfNeeded = (tracked: TrackedTool) => {
+          if (!tracked.started) {
+            closeContentBlocks()
+            tracked.started = true
+            emit({
+              type: "tool-input-start",
+              id: tracked.id,
+              toolName: tracked.toolName,
+              title: tracked.title,
+              providerExecuted: true,
+              dynamic: true,
+            })
+          }
+          if (!tracked.called) {
+            tracked.called = true
+            emit({ type: "tool-input-end", id: tracked.id })
+            emit({
+              type: "tool-call",
+              toolCallId: tracked.id,
+              toolName: tracked.toolName,
+              input: tracked.inputJson,
+              providerExecuted: true,
+              dynamic: true,
+            })
+          }
+        }
+
+        const emitToolResult = (tracked: TrackedTool, status: string) => {
+          if (tracked.finished) return
+          emitToolCallIfNeeded(tracked)
+          tracked.finished = true
+          emit({
+            type: "tool-result",
+            toolCallId: tracked.id,
+            toolName: tracked.toolName,
+            result: formatToolResult(tracked, status),
+            ...(ERROR_TOOL_STATUSES.has(status) ? { isError: true } : {}),
+            dynamic: true,
+          })
+        }
+
+        finishStream = (stopReason = "end_turn", error?: string) => {
+          if (closed) return
+          options.abortSignal?.removeEventListener("abort", onAbort)
+          unsub?.()
+          unsub = undefined
+          for (const tracked of tools.values()) {
+            if (!tracked.finished) emitToolResult(tracked, error ? "failed" : "completed")
+          }
+          if (error && !streamedText.trim()) {
+            emitText(`[Subagent error: ${error}]`)
+          }
+          closeContentBlocks()
+          emit({
+            type: "finish",
+            finishReason: mapFinishReason(stopReason),
+            usage: estimateUsage(channel.promptText, streamedText, streamedThought),
+          })
+          closed = true
+          try {
+            streamController.close()
+          } catch {
+            // already closed
+          }
+        }
+
+        emit({ type: "stream-start", warnings: [] })
+        emit({ type: "response-metadata", id: completionId, timestamp, modelId })
+
+        if (options.abortSignal?.aborted) {
+          finishStream("cancelled")
+          return
+        }
+        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
+
+        unsub = channel.subscribe((item: MirrorTurnItem) => {
+          if (closed) return
+          if (item.type === "done") {
+            finishStream(item.stopReason, item.error)
+            return
+          }
+          if (item.type === "text" && item.text) {
+            emitText(item.text)
+          } else if (item.type === "thought" && item.text) {
+            emitReasoning(item.text)
+          } else if (item.type === "plan") {
+            if (item.removed) return
+            const rendered = renderPlanToolCall(item)
+            if (!rendered) return
+            closeContentBlocks()
+            const planCallId = `acp-plan-${item.planId}-${++planSeq}`
+            emit({
+              type: "tool-call",
+              toolCallId: planCallId,
+              toolName: rendered.toolName,
+              input: rendered.inputJson,
+              providerExecuted: true,
+              dynamic: true,
+            })
+            emit({
+              type: "tool-result",
+              toolCallId: planCallId,
+              toolName: rendered.toolName,
+              result: rendered.result,
+              dynamic: true,
+            })
+          } else if (item.type === "tool") {
+            const tracked = updateTrackedTool(tools, item)
+            const status = item.status.toLowerCase()
+            const isTerminal = TERMINAL_TOOL_STATUSES.has(status)
+            const hasMetadata =
+              tracked.rawInput !== undefined ||
+              (tracked.locations !== undefined && tracked.locations.length > 0) ||
+              (tracked.kind !== undefined && Boolean(tracked.title && tracked.title !== tracked.id))
+            if (!tracked.called && (hasMetadata || isTerminal)) {
+              emitToolCallIfNeeded(tracked)
+            }
+            if (isTerminal) {
+              emitToolResult(tracked, status)
+            }
+          }
+        })
+      },
+      cancel() {
+        closed = true
+        options.abortSignal?.removeEventListener("abort", onAbort)
+        unsub?.()
+        unsub = undefined
+      },
+    })
+
+    return { stream }
   }
 }
 
@@ -1708,6 +2371,55 @@ function errorLabel(error: unknown): string {
 
 function makeCompletionId(): string {
   return `acp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+function stripChildEventMetadata(event: PromptEvent, childTitle: string | undefined): PromptEvent {
+  if (event.type === "tool") {
+    let title = event.title
+    if (childTitle && title.startsWith(`${childTitle}: `)) {
+      title = title.slice(childTitle.length + 2)
+    }
+    const { childSession: _ignored, ...rest } = event
+    return { ...rest, title }
+  }
+  if (event.type === "text" || event.type === "thought" || event.type === "plan") {
+    const { childSession: _ignored, ...rest } = event
+    return rest
+  }
+  return event
+}
+
+function isAsyncSubagentLaunch(title: string, rawInput: Record<string, unknown> | undefined): boolean {
+  const lower = title.toLowerCase()
+  if (lower.includes("invoke_subagent")) return true
+  if (rawInput) {
+    if (Array.isArray(rawInput.Subagents) && rawInput.Subagents.length > 0) return true
+    if (typeof rawInput.Role === "string" && typeof rawInput.Prompt === "string") return true
+    if (
+      typeof rawInput.action === "string" &&
+      rawInput.action.trim().toLowerCase() === "add" &&
+      (lower.includes("swarm") || typeof rawInput.brief === "string" || typeof rawInput.name === "string")
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function extractSessionRefFromContent(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  for (const item of content) {
+    if (isRecord(item) && item.type === "session" && typeof item.sessionId === "string" && item.sessionId.trim()) {
+      return item.sessionId.trim()
+    }
+  }
+  return undefined
+}
+
+function formatToolResultAsText(tracked: TrackedTool, status: string, runtime?: AgentRuntime): string {
+  const formatted = formatToolResult(tracked, status, runtime)
+  if (typeof formatted === "string") return formatted
+  return safeJsonStringify(formatted)
 }
 
 function isRecord(value: unknown): value is Record<string, any> {

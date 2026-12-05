@@ -2,6 +2,7 @@ import { Model, Provider, type Plugin as PluginAPI } from "@opencode/plugin"
 import { promises as fs } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import { AgentRegistry, type AgentRuntime, type PromptEvent, type PromptOutcome } from "./agents"
+import { AgySubagentWatcher } from "./agy-subagents"
 import type { ElicitationRequest, ElicitationResponse, PermissionOutcome, PermissionRequest } from "./acp/protocol"
 import { loadConfig } from "./config"
 import {
@@ -20,6 +21,7 @@ import {
   unregisterActiveRegistry,
 } from "./provider"
 import { mirrorOpenCodeSkills, type MirroredSkills } from "./skills"
+import { isMirroredChildCompletionMessage, SubagentMirrorHub } from "./subagents"
 
 const PROVIDER_ID = "acp"
 const AISDK_PACKAGE_NAME = "opencode-pure-acp"
@@ -59,6 +61,7 @@ export default {
     let commandReloadTimer: ReturnType<typeof setTimeout> | undefined
     const knownProviderSessions = new Set<string>()
     const pendingSteers = new Set<string>()
+    const pendingMirrorWakes = new Set<string>()
     const wakingSessions = new Set<string>()
     const scheduleCommandReload = () => {
       if (cleanedUp || isAcpChild || config.commands === false) return
@@ -142,8 +145,69 @@ export default {
       }
 
       if (config.provider.enabled && !isAcpChild) {
+      const subagentHub =
+        config.mirrorSubagents !== false
+          ? new SubagentMirrorHub({
+              providerID: PROVIDER_ID,
+              log: (level, message) => {
+                const line = `[opencode-pure-acp] ${message}`
+                if (level === "error") console.error(line)
+                else if (level === "warn") console.warn(line)
+                else console.log(line)
+              },
+              bridge: {
+                createChildSession: async ({ parentID, title, model, metadata }) => {
+                  const created = await ctx.session.create({
+                    parentID: parentID as never,
+                    title,
+                    ...(model ? { model: model as never } : {}),
+                    ...(metadata ? { metadata: metadata as never } : {}),
+                  })
+                  return { id: String(created.id) }
+                },
+                startMirrorTurn: async ({ sessionID, text, description, metadata, isFollowUp }) => {
+                  if (isFollowUp) {
+                    await ctx.session.synthetic({
+                      sessionID: sessionID as never,
+                      text,
+                      ...(description ? { description } : {}),
+                      ...(metadata ? { metadata: metadata as never } : {}),
+                      resume: true,
+                    })
+                    return
+                  }
+                  await ctx.session.prompt({
+                    sessionID: sessionID as never,
+                    text,
+                    ...(metadata ? { metadata: metadata as never } : {}),
+                  })
+                },
+                updateTitle: async (sessionID, title) => {
+                  await ctx.session.update({
+                    sessionID: sessionID as never,
+                    title,
+                  })
+                },
+              },
+            })
+          : undefined
+      const agyWatcher = subagentHub
+        ? new AgySubagentWatcher(subagentHub, {
+            log: (level, message) => {
+              const line = `[opencode-pure-acp] ${message}`
+              if (level === "error") console.error(line)
+              else if (level === "warn") console.warn(line)
+              else console.log(line)
+            },
+          })
+        : undefined
+      if (agyWatcher) providerCleanups.push(async () => agyWatcher.dispose())
+      if (subagentHub) providerCleanups.push(async () => subagentHub.dispose())
+
       const sdk = createAcpProviderSdk(registry, {
         cwd: ctx.location.directory,
+        ...(subagentHub ? { subagentHub } : {}),
+        ...(agyWatcher ? { agyWatcher } : {}),
         ...(config.elicitation !== false
           ? {
               onElicitation: ({ sessionID, request, signal }) =>
@@ -228,6 +292,59 @@ export default {
       )
       providerCleanups.push(() => promptHook.dispose())
 
+      if (subagentHub) {
+        const titleHook = await ctx.session.hook(
+          "title",
+          (event) => {
+            if (event.result) return
+            const mirrored = subagentHub.getByChildSessionID(String(event.sessionID))
+            if (mirrored) {
+              event.result = mirrored.title
+            }
+          },
+          { providerID },
+        )
+        providerCleanups.push(() => titleHook.dispose())
+
+        const contextHook = await ctx.session.hook(
+          "context",
+          (event) => {
+            if (String(event.model.providerID) !== PROVIDER_ID) return
+            const sid = String(event.sessionID)
+            if (subagentHub.isMirroredChildSession(sid)) return
+
+            // Inspect trailing messages after the last assistant turn to detect
+            // OpenCode's automatic `<background-result>` wake from a mirrored child.
+            let lastAssistantIndex = -1
+            for (let i = event.messages.length - 1; i >= 0; i--) {
+              if (event.messages[i]?.role === "assistant") {
+                lastAssistantIndex = i
+                break
+              }
+            }
+            const trailing = event.messages.slice(lastAssistantIndex + 1).filter((msg) => msg.role === "user")
+            if (
+              trailing.length > 0 &&
+              trailing.every((msg) =>
+                isMirroredChildCompletionMessage(
+                  {
+                    metadata: msg.metadata,
+                    text: sessionRequestMessageText(msg),
+                  },
+                  (id) => subagentHub.isMirroredChildSession(id),
+                ),
+              )
+            ) {
+              pendingMirrorWakes.add(sid)
+            } else {
+              pendingMirrorWakes.delete(sid)
+            }
+          },
+          { providerID },
+        )
+        providerCleanups.push(() => contextHook.dispose())
+      }
+
       const requestHook = await ctx.session.hook(
         "model.request",
         (event) => {
@@ -235,10 +352,17 @@ export default {
             const sid = String(event.sessionID)
             event.headers["x-acp-session"] = sid
             event.headers["x-acp-kind"] = event.kind
+            if (subagentHub?.isMirroredChildSession(sid)) {
+              event.headers["x-acp-mirror-child"] = "1"
+              return
+            }
             if (event.kind === "primary") {
               knownProviderSessions.add(sid)
               if (pendingSteers.delete(sid)) {
                 event.headers["x-acp-steer"] = "1"
+              }
+              if (pendingMirrorWakes.delete(sid)) {
+                event.headers["x-acp-mirror-wake"] = "1"
               }
             }
             if (event.model.variant) {
@@ -923,6 +1047,21 @@ async function handleOpenCodePermissionQuestion(
   } catch {
     return "cancelled"
   }
+}
+
+function sessionRequestMessageText(message: { content?: unknown }): string {
+  const content = message.content
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((part) => {
+      if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+        return (part as { text: string }).text
+      }
+      return ""
+    })
+    .filter(Boolean)
+    .join("\n")
 }
 
 function errorMessage(error: unknown): string {

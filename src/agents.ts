@@ -78,9 +78,17 @@ export interface PromptInput {
   onEvent?: (event: PromptEvent) => void
 }
 
+export interface ChildSessionRef {
+  id: string
+  parentId?: string
+  depth?: number
+  title?: string
+  description?: string
+}
+
 export type PromptEvent =
-  | { type: "text"; text: string }
-  | { type: "thought"; text: string }
+  | { type: "text"; text: string; childSession?: ChildSessionRef }
+  | { type: "thought"; text: string; childSession?: ChildSessionRef }
   | {
       type: "tool"
       id: string
@@ -91,6 +99,7 @@ export type PromptEvent =
       rawOutput?: unknown
       content?: unknown
       locations?: Array<{ path: string; line?: number | null }>
+      childSession?: ChildSessionRef
     }
   | {
       type: "plan"
@@ -98,6 +107,13 @@ export type PromptEvent =
       entries?: PlanEntry[]
       markdown?: string
       removed?: boolean
+      childSession?: ChildSessionRef
+    }
+  | {
+      type: "subagent_state"
+      childSession: ChildSessionRef
+      status: "running" | "idle" | "error" | "cancelled"
+      stopReason?: string
     }
   | { type: "queue"; position: number }
 
@@ -311,9 +327,13 @@ export class AgentRuntime {
   #lastError?: string
   #sessions = new Map<string, SessionState>()
   #sessionIdToLabel = new Map<string, string>()
+  #childSessions = new Map<string, { parentSessionId: string; ref: ChildSessionRef }>()
   #unsolicited = new Map<string, UnsolicitedInbox>()
   #sessionQueues = new Map<string, { tail: Promise<unknown>; depth: number }>()
-  #activeTurns = new Map<string, Set<{ label: string; sessionId: string; controller: AbortController }>>()
+  #activeTurns = new Map<
+    string,
+    Set<{ label: string; sessionId: string; controller: AbortController; onEvent?: (event: PromptEvent) => void }>
+  >()
   #permissions = new Map<string, (request: PermissionRequest) => Promise<PermissionOutcome>>()
   #elicitations = new Map<string, (request: ElicitationRequest) => Promise<ElicitationResponse>>()
   #availableCommands: AvailableCommand[] = []
@@ -361,6 +381,14 @@ export class AgentRuntime {
 
   get permission(): string {
     return this.#config.permission
+  }
+
+  get args(): readonly string[] {
+    return this.#config.args
+  }
+
+  sessionIdFor(label: string): string | undefined {
+    return this.#sessions.get(label)?.sessionId
   }
 
   get disposed(): boolean {
@@ -838,7 +866,7 @@ export class AgentRuntime {
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     input.signal?.addEventListener("abort", onAbort, { once: true })
-    const turn = { label: input.session, sessionId: session.sessionId, controller }
+    const turn = { label: input.session, sessionId: session.sessionId, controller, onEvent: input.onEvent }
     this.#addActiveTurn(input.session, turn)
     this.#permissions.set(session.sessionId, input.permission)
     if (input.elicitation) {
@@ -873,9 +901,15 @@ export class AgentRuntime {
         timeout: input.timeout ?? this.#timeout,
         maxTimeout: this.#maxTimeout,
         onUpdate: (update) => {
+          const childSession = extractChildSessionMeta(update)
           if (update?.sessionUpdate === "agent_message_chunk") {
             const text = textOf(update.content)
             if (text) {
+              if (childSession) {
+                emittedOutput = true
+                input.onEvent?.({ type: "text", text, childSession })
+                return
+              }
               const msgId = update.messageId ?? undefined
               const prefix =
                 msgId !== undefined && msgId !== lastMessageId && emittedText ? "\n\n" : ""
@@ -889,6 +923,11 @@ export class AgentRuntime {
           if (update?.sessionUpdate === "agent_thought_chunk") {
             const text = textOf(update.content)
             if (text) {
+              if (childSession) {
+                emittedOutput = true
+                input.onEvent?.({ type: "thought", text, childSession })
+                return
+              }
               const msgId = update.messageId ?? undefined
               const prefix =
                 msgId !== undefined && msgId !== lastThoughtMessageId && emittedThought ? "\n\n" : ""
@@ -903,11 +942,12 @@ export class AgentRuntime {
             update?.sessionUpdate === "tool_call" ||
             update?.sessionUpdate === "tool_call_update" ||
             update?.sessionUpdate === "plan" ||
-            update?.sessionUpdate === "plan_update"
+            update?.sessionUpdate === "plan_update" ||
+            update?.sessionUpdate === "subagent_update"
           ) {
             emittedOutput = true
           }
-          this.#forward(update, input.onEvent)
+          this.#forward(update, input.onEvent, childSession)
         },
       })
       session.turns++
@@ -969,7 +1009,7 @@ export class AgentRuntime {
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     input.signal?.addEventListener("abort", onAbort, { once: true })
-    const turn = { label: input.session, sessionId: session.sessionId, controller }
+    const turn = { label: input.session, sessionId: session.sessionId, controller, onEvent: input.onEvent }
     this.#addActiveTurn(input.session, turn)
     const prevPermission = this.#permissions.get(session.sessionId)
     const prevElicitation = this.#elicitations.get(session.sessionId)
@@ -998,9 +1038,15 @@ export class AgentRuntime {
         timeout: input.timeout ?? this.#timeout,
         maxTimeout: this.#maxTimeout,
         onUpdate: (update) => {
+          const childSession = extractChildSessionMeta(update)
           if (update?.sessionUpdate === "agent_message_chunk") {
             const text = textOf(update.content)
             if (text) {
+              if (childSession) {
+                emittedOutput = true
+                input.onEvent?.({ type: "text", text, childSession })
+                return
+              }
               const msgId = update.messageId ?? undefined
               const prefix =
                 msgId !== undefined && msgId !== lastMessageId && emittedText ? "\n\n" : ""
@@ -1014,6 +1060,11 @@ export class AgentRuntime {
           if (update?.sessionUpdate === "agent_thought_chunk") {
             const text = textOf(update.content)
             if (text) {
+              if (childSession) {
+                emittedOutput = true
+                input.onEvent?.({ type: "thought", text, childSession })
+                return
+              }
               const msgId = update.messageId ?? undefined
               const prefix =
                 msgId !== undefined && msgId !== lastThoughtMessageId && emittedThought ? "\n\n" : ""
@@ -1028,11 +1079,12 @@ export class AgentRuntime {
             update?.sessionUpdate === "tool_call" ||
             update?.sessionUpdate === "tool_call_update" ||
             update?.sessionUpdate === "plan" ||
-            update?.sessionUpdate === "plan_update"
+            update?.sessionUpdate === "plan_update" ||
+            update?.sessionUpdate === "subagent_update"
           ) {
             emittedOutput = true
           }
-          this.#forward(update, input.onEvent)
+          this.#forward(update, input.onEvent, childSession)
         },
       })
       session.turns++
@@ -1073,7 +1125,10 @@ export class AgentRuntime {
     }
   }
 
-  #addActiveTurn(label: string, turn: { label: string; sessionId: string; controller: AbortController }): void {
+  #addActiveTurn(
+    label: string,
+    turn: { label: string; sessionId: string; controller: AbortController; onEvent?: (event: PromptEvent) => void },
+  ): void {
     let set = this.#activeTurns.get(label)
     if (!set) {
       set = new Set()
@@ -1082,7 +1137,10 @@ export class AgentRuntime {
     set.add(turn)
   }
 
-  #removeActiveTurn(label: string, turn: { label: string; sessionId: string; controller: AbortController }): void {
+  #removeActiveTurn(
+    label: string,
+    turn: { label: string; sessionId: string; controller: AbortController; onEvent?: (event: PromptEvent) => void },
+  ): void {
     const set = this.#activeTurns.get(label)
     if (!set) return
     set.delete(turn)
@@ -1119,11 +1177,53 @@ export class AgentRuntime {
       return
     }
 
+    // ACP v2 subagent announcement on the parent session: register child -> parent mapping.
+    if (update?.sessionUpdate === "subagent_update" && typeof update.sessionId === "string" && update.sessionId) {
+      const childId = update.sessionId
+      const existing = this.#childSessions.get(childId)
+      const ref: ChildSessionRef = {
+        id: childId,
+        parentId: sessionId,
+        ...(typeof update.title === "string" && update.title.trim()
+          ? { title: update.title.trim() }
+          : existing?.ref.title
+            ? { title: existing.ref.title }
+            : {}),
+        ...(typeof update.description === "string" && update.description.trim()
+          ? { description: update.description.trim() }
+          : existing?.ref.description
+            ? { description: existing.ref.description }
+            : {}),
+      }
+      this.#childSessions.set(childId, { parentSessionId: sessionId, ref })
+    }
+
+    // ACP v2 child-session update emitted directly under the child's own sessionId.
+    const childEntry = this.#childSessions.get(sessionId)
+    if (childEntry) {
+      const parentLabel = this.#sessionIdToLabel.get(childEntry.parentSessionId)
+      if (!parentLabel) return
+      const activeSet = this.#activeTurns.get(parentLabel)
+      if (activeSet && activeSet.size > 0) {
+        for (const active of activeSet) {
+          this.#forward(update, active.onEvent, childEntry.ref)
+        }
+        return
+      }
+      // Parent is idle: deliver through unsolicited inbox so child updates still stream.
+      this.#forwardUnsolicited(parentLabel, update, childEntry.ref)
+      return
+    }
+
     const label = this.#sessionIdToLabel.get(sessionId)
     if (!label) return
     const activeSet = this.#activeTurns.get(label)
     if (activeSet && activeSet.size > 0) return
 
+    this.#forwardUnsolicited(label, update, extractChildSessionMeta(update))
+  }
+
+  #forwardUnsolicited(label: string, update: any, childSession?: ChildSessionRef): void {
     // Idle session received an unsolicited update (e.g. background subagent or scheduled wake).
     const kind = update?.sessionUpdate
     if (
@@ -1134,6 +1234,8 @@ export class AgentRuntime {
       kind !== "plan" &&
       kind !== "plan_update" &&
       kind !== "plan_removed" &&
+      kind !== "subagent_update" &&
+      kind !== "state_update" &&
       kind !== "usage_update"
     ) {
       return
@@ -1227,6 +1329,10 @@ export class AgentRuntime {
     if (kind === "agent_message_chunk") {
       const text = textOf(update.content)
       if (!text) return
+      if (childSession) {
+        pushEvent({ type: "text", text, childSession })
+        return
+      }
       const msgId = update.messageId ?? undefined
       const prefix = msgId !== undefined && msgId !== inbox.lastMessageId && inbox.emittedText ? "\n\n" : ""
       inbox.lastMessageId = msgId
@@ -1238,6 +1344,10 @@ export class AgentRuntime {
     if (kind === "agent_thought_chunk") {
       const text = textOf(update.content)
       if (!text) return
+      if (childSession) {
+        pushEvent({ type: "thought", text, childSession })
+        return
+      }
       const msgId = update.messageId ?? undefined
       const prefix =
         msgId !== undefined && msgId !== inbox.lastThoughtMessageId && inbox.emittedThought ? "\n\n" : ""
@@ -1247,10 +1357,10 @@ export class AgentRuntime {
       return
     }
 
-    this.#forward(update, pushEvent)
+    this.#forward(update, pushEvent, childSession)
   }
 
-  #forward(update: any, onEvent?: (event: PromptEvent) => void): void {
+  #forward(update: any, onEvent?: (event: PromptEvent) => void, childSession?: ChildSessionRef): void {
     if (update?.sessionUpdate === "config_option_update") {
       const options = asConfigOptions(update.configOptions)
       const modelOpt = modelConfigOption(options)
@@ -1263,15 +1373,16 @@ export class AgentRuntime {
       return
     }
     if (!onEvent) return
+    const effectiveChild = childSession ?? extractChildSessionMeta(update)
     switch (update?.sessionUpdate) {
       case "agent_message_chunk": {
         const text = textOf(update.content)
-        if (text) onEvent({ type: "text", text })
+        if (text) onEvent({ type: "text", text, ...(effectiveChild ? { childSession: effectiveChild } : {}) })
         return
       }
       case "agent_thought_chunk": {
         const text = textOf(update.content)
-        if (text) onEvent({ type: "thought", text })
+        if (text) onEvent({ type: "thought", text, ...(effectiveChild ? { childSession: effectiveChild } : {}) })
         return
       }
       case "tool_call":
@@ -1287,6 +1398,7 @@ export class AgentRuntime {
           ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
           ...(update.content !== undefined ? { content: update.content } : {}),
           ...(Array.isArray(update.locations) && update.locations.length > 0 ? { locations: update.locations } : {}),
+          ...(effectiveChild ? { childSession: effectiveChild } : {}),
         })
         return
       }
@@ -1296,6 +1408,7 @@ export class AgentRuntime {
           type: "plan",
           planId: "default",
           entries: update.entries,
+          ...(effectiveChild ? { childSession: effectiveChild } : {}),
         })
         return
       }
@@ -1304,15 +1417,54 @@ export class AgentRuntime {
         if (!plan || typeof plan !== "object") return
         const planId = typeof plan.planId === "string" && plan.planId ? plan.planId : "default"
         if (plan.type === "items" && Array.isArray(plan.entries)) {
-          onEvent({ type: "plan", planId, entries: plan.entries })
+          onEvent({
+            type: "plan",
+            planId,
+            entries: plan.entries,
+            ...(effectiveChild ? { childSession: effectiveChild } : {}),
+          })
         } else if (plan.type === "markdown" && typeof plan.content === "string") {
-          onEvent({ type: "plan", planId, markdown: plan.content })
+          onEvent({
+            type: "plan",
+            planId,
+            markdown: plan.content,
+            ...(effectiveChild ? { childSession: effectiveChild } : {}),
+          })
         }
         return
       }
       case "plan_removed": {
         const planId = typeof update.planId === "string" && update.planId ? update.planId : "default"
-        onEvent({ type: "plan", planId, removed: true })
+        onEvent({ type: "plan", planId, removed: true, ...(effectiveChild ? { childSession: effectiveChild } : {}) })
+        return
+      }
+      case "subagent_update": {
+        if (typeof update.sessionId !== "string" || !update.sessionId) return
+        const ref: ChildSessionRef = {
+          id: update.sessionId,
+          ...(typeof update.title === "string" && update.title.trim() ? { title: update.title.trim() } : {}),
+          ...(typeof update.description === "string" && update.description.trim()
+            ? { description: update.description.trim() }
+            : {}),
+        }
+        const stateStatus = mapSubagentStateStatus(update.state)
+        onEvent({
+          type: "subagent_state",
+          childSession: ref,
+          status: stateStatus.status,
+          ...(stateStatus.stopReason ? { stopReason: stateStatus.stopReason } : {}),
+        })
+        return
+      }
+      case "state_update": {
+        if (!effectiveChild) return
+        const stateStatus = mapSubagentStateStatus(update)
+        onEvent({
+          type: "subagent_state",
+          childSession: effectiveChild,
+          status: stateStatus.status,
+          ...(stateStatus.stopReason ? { stopReason: stateStatus.stopReason } : {}),
+        })
         return
       }
       default:
@@ -1325,6 +1477,7 @@ export class AgentRuntime {
       this.#connection = undefined
       this.#sessions.clear()
       this.#sessionIdToLabel.clear()
+      this.#childSessions.clear()
       for (const label of [...this.#unsolicited.keys()]) this.#clearUnsolicited(label)
       this.#status = "failed"
       if (reason !== undefined) this.#lastError = errorMessage(reason)
@@ -1359,7 +1512,7 @@ export class AgentRuntime {
               ],
             }
           : {}),
-        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.2.0" },
+        clientInfo: { name: "opencode-pure-acp", title: "OpenCode Pure ACP", version: "0.3.0" },
         onPermission: async (request) => {
           const handler = this.#permissions.get(request.sessionId)
           if (handler) return handler(request)
@@ -2082,6 +2235,37 @@ function isRecoverableConnectionError(error: unknown): boolean {
     msg.includes("ACP agent stdout closed") ||
     msg.includes("EPIPE")
   )
+}
+
+function extractChildSessionMeta(update: any): ChildSessionRef | undefined {
+  const meta = update?._meta
+  if (!meta || typeof meta !== "object") return undefined
+  const child = (meta as Record<string, unknown>)["opencode/child-session"]
+  if (!child || typeof child !== "object") return undefined
+  const rec = child as Record<string, unknown>
+  if (typeof rec.id !== "string" || !rec.id.trim()) return undefined
+  return {
+    id: rec.id.trim(),
+    ...(typeof rec.parentID === "string" && rec.parentID.trim() ? { parentId: rec.parentID.trim() } : {}),
+    ...(typeof rec.depth === "number" && Number.isFinite(rec.depth) ? { depth: rec.depth } : {}),
+    ...(typeof rec.title === "string" && rec.title.trim() ? { title: rec.title.trim() } : {}),
+  }
+}
+
+function mapSubagentStateStatus(state: any): {
+  status: "running" | "idle" | "error" | "cancelled"
+  stopReason?: string
+} {
+  if (!state || typeof state !== "object") return { status: "running" }
+  const raw = typeof state.status === "string" ? state.status.toLowerCase() : typeof state.state === "string" ? state.state.toLowerCase() : ""
+  const stopReason = typeof state.stopReason === "string" && state.stopReason.trim() ? state.stopReason.trim() : undefined
+  if (raw === "idle" || raw === "completed" || raw === "done") {
+    if (stopReason === "cancelled" || stopReason === "canceled") return { status: "cancelled", stopReason }
+    return { status: "idle", ...(stopReason ? { stopReason } : {}) }
+  }
+  if (raw === "error" || raw === "failed") return { status: "error", ...(stopReason ? { stopReason } : {}) }
+  if (raw === "cancelled" || raw === "canceled") return { status: "cancelled", ...(stopReason ? { stopReason } : {}) }
+  return { status: "running" }
 }
 
 function errorMessage(error: unknown): string {

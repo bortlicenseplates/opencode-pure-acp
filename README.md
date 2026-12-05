@@ -129,6 +129,7 @@ Global options sitting next to `agents`:
 - `commands` — register advertised ACP slash commands (`available_commands_update`) in OpenCode's palette as `/<agent>:<command>` (`true` by default).
 - `elicitation` — advertise standard ACP form elicitation (`elicitation/create`) and route structured agent questions (including `qN`/`qN_other` forms and `interaction_*` permission questions) to OpenCode's native `question` UI (`true` by default).
 - `unsolicitedWake` — automatically wake idle OpenCode sessions when an ACP agent emits unsolicited background updates such as finishing subagents or scheduled wakes (`true` by default).
+- `mirrorSubagents` — mirror external ACP subagents into real OpenCode child sessions (`parentID`) so pressing `Down` (`session.child.first`), `Left`/`Right`, and `Up` (`session.parent`) lets you inspect live subagent output just like native OpenCode subagents (`true` by default).
 
 ### Permission policies
 
@@ -156,6 +157,7 @@ Global options sitting next to `agents`:
 - unsolicited background wakeup buffering & auto-delivery for async subagents/tasks that outlive a `session/prompt` turn
 - mid-turn prompt steering (`delivery: "steer"`) without killing running subagents, plus automatic pause of inactivity timeouts while awaiting human input
 - native subagent/swarm (`invoke_subagent`, `swarm add`), `update_steps` checklist, diff preview, and terminal output rendering in OpenCode's TUI
+- live OpenCode child-session mirroring for ACP subagents (press `Down` to inspect subagent output, `Left`/`Right` to cycle siblings, `Up` to return to parent) via standard ACP `subagent_update`, `opencode/child-session` updates, generic `Agent`/`Task` tool calls, and live local transcript tailing for Antigravity (`agy`) — with zero MCP bridge and automatic parent `<background-result>` wake deduplication
 - native `/compact` hook forwarding to agents that advertise a `compact` slash command
 - image, audio, and embedded/linked document attachments (capability-gated)
 - OpenCode skill mirroring via standard ACP `additionalDirectories` (no MCP bridge)
